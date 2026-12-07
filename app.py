@@ -9866,49 +9866,6 @@ def _try_extract_wallet_from_jwt(token: str) -> Optional[str]:
     except Exception:
         return None
         
-def _extract_wallet_from_jwt_best_effort(token: str):
-    """
-    Best-effort: decode JWT payload WITHOUT verifying signature.
-    Walk nested payload to find an EVM address (Privy-style tokens often nest wallet/address).
-    """
-    try:
-        parts = (token or "").split(".")
-        if len(parts) < 2:
-            return None
-
-        payload_b64 = parts[1]
-        payload_b64 += "=" * (-len(payload_b64) % 4)
-
-        import base64
-        import json
-
-        payload = json.loads(
-            base64.urlsafe_b64decode(payload_b64.encode("utf-8")).decode("utf-8")
-        )
-
-        candidates = []
-
-        def walk(obj):
-            if isinstance(obj, dict):
-                for k, v in obj.items():
-                    kl = str(k).lower()
-                    if kl in ("wallet", "wallet_address", "walletaddress", "address", "sub") and isinstance(v, str):
-                        candidates.append(v)
-                    walk(v)
-            elif isinstance(obj, list):
-                for it in obj:
-                    walk(it)
-
-        walk(payload)
-
-        for v in candidates:
-            if isinstance(v, str) and _looks_like_evm_addr(v):
-                return _norm_addr(v)
-
-        return None
-    except Exception:
-        return None
-
 def _pick_wallet_from_request() -> Optional[str]:
     body = request.get_json(silent=True) or {}
 
@@ -9986,12 +9943,15 @@ def _require_auth() -> Optional[str]:
     except Exception as auth_exc:
         print(f"[NEXUS AUTH] token verification error path={request.path} type={type(auth_exc).__name__}")
 
-    # (3) Privy-style JWT (best-effort decode without verification)
-    wa = _extract_wallet_from_jwt_best_effort(token)
-    if isinstance(wa, str) and _looks_like_evm_addr(wa):
-        return _norm_addr(wa)
-
-    return None
+    # A request wallet selects an account, never authenticates it.
+    if token.count(".") != 2:
+        return None
+    try:
+        requested = request.headers.get("X-Wallet-Address") or _pick_wallet_from_request()
+        return _capital_privy_wallet_from_token(token, requested) or None
+    except Exception as exc:
+        print(f"[NEXUS AUTH] Privy denied type={type(exc).__name__}")
+        return None
 
 @app.route("/api/nexus/trading/aggressive-ack", methods=["POST"])
 def api_nexus_trading_aggressive_ack():
@@ -10154,114 +10114,6 @@ def api_nexus_nkr_aggressive_ack():
         "ts": ts,
     })
 
-
-    # ✅ Anonymous bypass (dev / SAFE mode) when NO bearer token
-    if not auth.lower().startswith("bearer "):
-        if allow_anon and (request.path.startswith("/api/grid/") or request.path.startswith("/api/ai/")):
-            return _pick_wallet_from_request()
-        return None
-
-    token = auth.split(" ", 1)[1].strip()
-
-    # ✅ Allow anonymous for Grid + AI endpoints EVEN if a Bearer token is present (Privy sends it always)
-    allow_anon = os.getenv("GRID_ALLOW_ANON", "0") == "1"
-    if allow_anon and (request.path.startswith("/api/grid/") or request.path.startswith("/api/ai/")):
-        body = request.get_json(silent=True) or {}
-        wa = (
-            body.get("wallet")
-            or body.get("wallet_address")
-            or body.get("walletAddress")
-            or request.headers.get("X-Wallet-Address")
-            or request.args.get("wallet")
-            or request.args.get("wallet_address")
-        )
-        if isinstance(wa, str) and _looks_like_evm_addr(wa):
-            return _norm_addr(wa)
-
-    # (1) Internal server API key
-    server_key = (os.getenv("NEXUS_API_KEY") or "").strip()
-    api_key_hdr = (request.headers.get("X-API-Key") or request.headers.get("x-api-key") or "").strip()
-    if server_key and api_key_hdr and secrets.compare_digest(api_key_hdr, server_key):
-        token = server_key
-
-    if server_key and secrets.compare_digest(token, server_key):
-        wa = _pick_wallet_from_request()
-        return wa  # wa is already normalized or None
-
-    # (2) Signed Nexus token issued by this backend. Token creation and
-    # verification intentionally share _AUTH_SERIALIZER. Log only the failure
-    # class/path; never log the token itself.
-    try:
-        payload = _AUTH_SERIALIZER.loads(token, max_age=60 * 60 * 24 * 30)  # 30d
-        if isinstance(payload, dict):
-            wa = payload.get("wallet") or payload.get("wallet_address") or payload.get("walletAddress")
-            if isinstance(wa, str) and _looks_like_evm_addr(wa):
-                return _norm_addr(wa)
-            print(f"[NEXUS AUTH] token payload has no valid wallet path={request.path}")
-    except SignatureExpired:
-        print(f"[NEXUS AUTH] token expired path={request.path}")
-    except BadSignature:
-        print(f"[NEXUS AUTH] bad token signature path={request.path}")
-    except Exception as auth_exc:
-        print(f"[NEXUS AUTH] token verification error path={request.path} type={type(auth_exc).__name__}")
-
-    # (3) Privy-style JWT (best-effort: decode without verification)
-    wa = _extract_wallet_from_jwt_best_effort(token)
-    if isinstance(wa, str) and _looks_like_evm_addr(wa):
-        return _norm_addr(wa)
-
-    # ✅ DEV/SAFE fallback even WITH bearer token (Privy token may not contain 0x wallet)
-    if allow_anon and (request.path.startswith("/api/grid/") or request.path.startswith("/api/ai/")):
-        return _pick_wallet_from_request()
-
-    return None
-
-    token = auth.split(" ", 1)[1].strip()
-
-    # (1) Internal server API key
-    server_key = (os.getenv("NEXUS_API_KEY") or "").strip()
-    # Accept server API key either via Authorization Bearer <key> OR X-API-Key header.
-    api_key_hdr = (request.headers.get("X-API-Key") or request.headers.get("x-api-key") or "").strip()
-    if server_key and api_key_hdr and secrets.compare_digest(api_key_hdr, server_key):
-        token = server_key
-
-    if server_key and secrets.compare_digest(token, server_key):
-        body = request.get_json(silent=True) or {}
-        wa = (
-            request.headers.get("X-Wallet-Address")
-            or request.args.get("wallet")
-            or request.args.get("wallet_address")
-            or body.get("wallet")
-            or body.get("wallet_address")
-            or body.get("walletAddress")
-        )
-        if isinstance(wa, str) and _looks_like_evm_addr(wa):
-            return _norm_addr(wa)
-        return None
-
-    # (2) Signed Nexus token issued by this backend. Token creation and
-    # verification intentionally share _AUTH_SERIALIZER. Log only the failure
-    # class/path; never log the token itself.
-    try:
-        payload = _AUTH_SERIALIZER.loads(token, max_age=60 * 60 * 24 * 30)  # 30d
-        if isinstance(payload, dict):
-            wa = payload.get("wallet") or payload.get("wallet_address") or payload.get("walletAddress")
-            if isinstance(wa, str) and _looks_like_evm_addr(wa):
-                return _norm_addr(wa)
-            print(f"[NEXUS AUTH] token payload has no valid wallet path={request.path}")
-    except SignatureExpired:
-        print(f"[NEXUS AUTH] token expired path={request.path}")
-    except BadSignature:
-        print(f"[NEXUS AUTH] bad token signature path={request.path}")
-    except Exception as auth_exc:
-        print(f"[NEXUS AUTH] token verification error path={request.path} type={type(auth_exc).__name__}")
-
-    # (3) Privy-style JWT (best-effort: decode without verification)
-    wa = _extract_wallet_from_jwt_best_effort(token)
-    if isinstance(wa, str) and _looks_like_evm_addr(wa):
-        return _norm_addr(wa)
-
-    return None
 
 def issue_token(wallet_address: str) -> str:
     wa = _norm_addr(wallet_address)
