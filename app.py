@@ -39006,28 +39006,7 @@ def _nkr_session_trade_events(chain_id: int, vault: str, session_id: int) -> lis
     request_errors = []
     successful_ranges = 0
 
-    stage_text = f"DISCOVERING_OPEN_ASSET range={start_block}-{latest}"
-    _live_engine_mark(
-        "NKR", status="closing", decision="DISCOVERING_OPEN_ASSET",
-        gate_status="EXIT_PENDING",
-        reason=f"Reading TradeExecuted events for session {sid} from block {start_block} to {latest}",
-        pending_tx="", last_error="",
-    )
-    try:
-        con = _db()
-        try:
-            with DB_WRITE_LOCK:
-                con.execute(
-                    "UPDATE nexus_live_core_vault_sessions SET status='CLOSING', updated_ts=?, last_error=? "
-                    "WHERE chain_id=? AND lower(vault_address)=? AND onchain_session_id=?",
-                    (int(time.time()), stage_text, cid, va.lower(), str(sid)),
-                )
-                con.commit()
-        finally:
-            con.close()
-    except Exception:
-        pass
-
+    # Shared by diagnostics and recovery. Only the exit controller owns lifecycle transitions.
     def fetch_range(lo: int, hi: int, depth: int = 0):
         nonlocal successful_ranges
         last_exc = None
@@ -39076,12 +39055,6 @@ def _nkr_session_trade_events(chain_id: int, vault: str, session_id: int) -> lis
                 f"cursor={cursor}:range={start_block}-{latest}:deadline={scan_deadline_sec}s"
             )
         hi = min(latest, cursor + base_chunk - 1)
-        _live_engine_mark(
-            "NKR", status="closing", decision="DISCOVERING_OPEN_ASSET",
-            gate_status="EXIT_PENDING",
-            reason=f"Scanning TradeExecuted blocks {cursor}-{hi} for session {sid}",
-            pending_tx="",
-        )
         logs = fetch_range(cursor, hi)
         for log in logs:
             topics = list((log or {}).get("topics") or [])
@@ -53080,6 +53053,94 @@ def _engine_history_normalize_engine(value):
     return v if v in ("GRID", "NKR", "TRADER") else ""
 
 
+def _history_swap_basis(logs, vault, sid, tx, stable, asset, decimals):
+    """Weighted average in settlement-token units. Never infer USD fees."""
+    from fractions import Fraction
+    from decimal import Decimal, localcontext
+    if not isinstance(logs, list) or not logs or len(logs) >= 1000 or asset == stable:
+        return None
+    quantity, basis, seen, result = 0, Fraction(0), set(), None
+    def units(value):
+        with localcontext() as ctx:
+            ctx.prec = 80
+            return format(Decimal(value.numerator) / Decimal(value.denominator) / (10 ** decimals), "f")
+    def order(log):
+        return int(log["blockNumber"], 16), int(log["logIndex"], 16)
+    for log in sorted(logs, key=order):
+        pos = order(log)
+        topics = log["topics"]
+        if (log.get("removed") or pos in seen or log["address"].lower() != vault
+                or topics[0].lower() != _NKR_TRADE_EXECUTED_TOPIC.lower() or int(topics[1], 16) != sid):
+            return None
+        seen.add(pos)
+        data = log["data"].removeprefix("0x")
+        if len(topics) != 4 or len(data) < 192:
+            return None
+        token_in, token_out = "0x" + topics[3][-40:].lower(), "0x" + data[24:64].lower()
+        if asset not in (token_in, token_out):
+            continue
+        amount_in, amount_out = int(data[64:128],16), int(data[128:192],16)
+        if min(amount_in, amount_out) <= 0:
+            return None
+        if (token_in, token_out) == (stable, asset):
+            quantity += amount_out
+            basis += amount_in
+        elif (token_in, token_out) == (asset, stable) and quantity >= amount_in:
+            cost = basis * amount_in / quantity
+            quantity -= amount_in
+            basis -= cost
+            if log["transactionHash"].lower() == tx:
+                if result is not None:
+                    return None
+                result = dict(proceeds=units(Fraction(amount_out)), costBasis=units(cost),
+                              difference=units(amount_out - cost), method="WEIGHTED_AVERAGE")
+        else:
+            return None
+    return result
+
+
+def _history_check_exit(wallet, engine, cid, tx, item):
+    # Use only the authenticated wallet's registered operation and session.
+    conn = _db()
+    try:
+        rows = conn.execute("""
+            SELECT DISTINCT lower(s.vault_address),s.onchain_session_id,s.tx_hash
+            FROM nexus_live_core_vault_sessions s JOIN nexus_live_operations o
+            ON lower(o.wallet_address)=lower(s.wallet_address) AND o.chain_id=s.chain_id
+            AND lower(o.vault_address)=lower(s.vault_address) AND o.onchain_session_id=s.onchain_session_id
+            WHERE lower(s.wallet_address)=? AND upper(s.engine)=? AND s.chain_id=?
+            AND lower(o.tx_hash)=? AND upper(o.op_type) IN ('EXIT','CLOSE') LIMIT 2
+        """, (wallet.lower(),engine,cid,tx)).fetchall()
+    finally:
+        conn.close()
+    if len(rows) != 1:
+        return None
+    vault, sid, creation = rows[0]
+    sid = int(sid)
+    if not re.fullmatch(r"0x[a-fA-F0-9]{64}", str(creation or "")):
+        return None
+    trades = [t for t in item.get("tradeExecutedRaw", []) if t.get("vault") == vault and t["sessionId"] == str(sid)]
+    if len(trades) != 1:
+        return None
+    stable, asset = trades[0]["tokenOut"], trades[0]["tokenIn"]
+    symbol = next((name for name, table in (("USDC",_USDC_BY_CHAIN),("USDT",_USDT_BY_CHAIN))
+                   if str(table.get(cid) or "").lower() == stable), None)
+    if not symbol:
+        return None
+    receipt = _rpc_call(cid,"eth_getTransactionReceipt",[creation])
+    if not receipt or int(receipt["status"],16) != 1 or receipt["transactionHash"].lower() != creation.lower():
+        return None
+    start, end = int(receipt["blockNumber"],16), item["blockNumber"]
+    if not 0 <= end - start < 2000:
+        return None
+    logs = _rpc_call(cid,"eth_getLogs",[dict(address=vault, fromBlock=hex(start), toBlock=hex(end),
+        topics=[_NKR_TRADE_EXECUTED_TOPIC, "0x"+format(sid,"064x")])])
+    result = _history_swap_basis(logs,vault,sid,tx,stable,asset,_nexus_wallet_swap_decimals(cid,stable))
+    if result:
+        result["currency"] = symbol
+    return result
+
+
 @app.route("/api/nexus/engine-history", methods=["GET"])
 def api_nexus_engine_history_get():
     wa, error_response = _nexus_wallet_from_request()
@@ -53108,6 +53169,11 @@ def api_nexus_engine_history_get():
         payload.setdefault("eventKey", row["event_key"])
         payload.setdefault("eventType", row["event_type"])
         payload["ts"] = _nexus_history_epoch_seconds(row["event_ts"] or payload.get("ts"), 0)
+        payload.pop("swapAccounting", None)
+        if payload.get("source") == "CLIENT_SESSION_STATE":
+            for field in ("receiptStatus","tradeExecutedRaw","gasUsedNative","blockNumber","metricsVerified"):
+                payload.pop(field, None)
+            payload["onchainConfirmed"] = False
         payload.pop("date", None)  # Broken legacy YYYY values must never override the real epoch.
         payload.setdefault("source", "RECORDED_TX" if re.fullmatch(r"0x[0-9a-fA-F]{64}", str(payload.get("txHash") or "")) else "SESSION_STATE")
         payload.setdefault("onchainConfirmed", False)
@@ -53179,13 +53245,14 @@ def api_nexus_engine_history_get():
     # BUILD572: opt-in, read-only, bounded receipt verification. No RPC calls
     # on periodic history polling. Preserve unverified state on RPC errors.
     if str(request.args.get("verify") or "") == "1":
+        basis_checked = False
         verified_count = 0
         seen_tx = set()
         for item in events:
             if verified_count >= 8:
                 break
             tx = str(item.get("txHash") or "")
-            cid = {"ETH":1,"BNB":56,"POL":137}.get(str(item.get("chain") or "").upper())
+            cid = _nkr_chain_id_from_key(item.get("chain"))
             if not cid or not re.fullmatch(r"0x[0-9a-fA-F]{64}",tx) or (cid,tx.lower()) in seen_tx:
                 continue
             seen_tx.add((cid,tx.lower()))
@@ -53202,7 +53269,8 @@ def api_nexus_engine_history_get():
                 gas_units = int(str(receipt.get("gasUsed") or "0x0"),16)
                 price_wei = int(str(receipt.get("effectiveGasPrice") or "0x0"),16)
                 if gas_units and price_wei:
-                    item["gasUsedNative"] = format(gas_units * price_wei / 1e18,".12g")
+                    whole, fraction = divmod(gas_units * price_wei, 10**18)
+                    item["gasUsedNative"] = f"{whole}.{fraction:018d}".rstrip("0").rstrip(".")
                 # Read exact TradeExecuted raw amounts only. These values are
                 # NOT USD and never imply a realized P&L or a valid swap price.
                 trades = []
@@ -53221,7 +53289,7 @@ def api_nexus_engine_history_get():
                             log_sid = int(str(topics[1]),16)
                             if sid.isdigit() and int(sid) != log_sid:
                                 continue
-                            trades.append({"sessionId":str(log_sid),
+                            trades.append({"sessionId":str(log_sid), "vault":str(log.get("address") or "").lower(),
                               "tokenIn":"0x"+str(topics[3])[-40:].lower(),
                               "tokenOut":"0x"+words[:64][-40:].lower(),
                               "amountInRaw":str(int(words[64:128],16)),
@@ -53230,6 +53298,14 @@ def api_nexus_engine_history_get():
                             continue
                 if trades:
                     item["tradeExecutedRaw"] = trades
+                    if not basis_checked and any(str(item.get(k) or "").upper() in ("EXIT","SELL","CLOSE","CLOSED") for k in ("eventType","action","side","status")):
+                        basis_checked = True
+                        try:
+                            accounting = _history_check_exit(wa,engine,cid,tx.lower(),item)
+                            if accounting:
+                                item["swapAccounting"] = accounting
+                        except Exception:
+                            pass
             except Exception:
                 item["receiptStatus"] = "RPC_UNAVAILABLE"
         # Apply the verified fields to duplicate representations of the same tx.
