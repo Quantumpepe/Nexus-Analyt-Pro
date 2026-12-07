@@ -2199,18 +2199,12 @@ def api_nexus_live_reservation_recover():
     nowi = int(time.time())
     for s in sessions:
         status_id=int(s.get("statusId") or 0)
-        open_assets=int(s.get("openAssetCount") or 0)
+        raw_count = str(s.get("openAssetCount","")).strip()
+        open_assets = int(raw_count) if raw_count.isdecimal() else -1
         ends_at=int(s.get("endsAt") or 0)
-        # ENGINE-435: CLOSING is always recoverable (finalize releases capital).
-        ghost_flat = False
-        if status_id == 3:
-            if open_assets > 0:
-                ghost_flat = True
-            open_assets = 0
-            s["openAssetCount"] = 0
-            s["ghostOpenCountCleared"] = True
+        # Match the worker's sessionOf check. A closing state is not proof of an empty position.
         expired_empty = bool(status_id in (1, 2) and open_assets == 0 and ends_at > 0 and ends_at <= nowi)
-        closing_empty = bool(status_id == 3)  # always after force-flat above
+        closing_empty = status_id == 3 and open_assets == 0
         s["statusLabel"]=status_labels.get(status_id,f"UNKNOWN_{status_id}")
         s["rawStatusId"]=status_id
         s["engine"]=engine
@@ -2220,8 +2214,8 @@ def api_nexus_live_reservation_recover():
             wallet=wa, chain_id=chain_id, vault=vault_addr, onchain_session_id=str(s.get("sessionId") or ""),
         )
         s["recoverable"]=bool(closing_empty or expired_empty)
-        if closing_empty and ghost_flat:
-            s["recoveryReason"]="CLOSING_GHOST_OPEN_COUNT"
+        if open_assets < 0:
+            s["recoveryReason"]="POSITION_COUNT_UNKNOWN"
         elif closing_empty:
             s["recoveryReason"]="CLOSING_EMPTY"
         elif expired_empty:
@@ -2233,8 +2227,8 @@ def api_nexus_live_reservation_recover():
         else:
             s["recoveryReason"]="NOT_REQUIRED"
     candidates=[s for s in sessions if s.get("recoverable")]
-    blocked=[s for s in sessions if int(s.get("statusId") or 0) in (1,2,3) and int(s.get("openAssetCount") or 0)>0]
-    preview=request.method=="GET" or not bool(body.get("execute"))
+    blocked=[s for s in sessions if int(s.get("statusId") or 0) in (1,2,3) and s.get("recoveryReason") in ("POSITION_COUNT_UNKNOWN","OPEN_POSITION_BLOCKS_FINALIZE")]
+    preview=request.method=="GET" or body.get("execute") is not True
     if preview:
         return jsonify({
             "status":"ok","mode":"preview","wallet":_norm_addr(wa),
@@ -2262,19 +2256,52 @@ def api_nexus_live_reservation_recover():
         conflicting=[x for x in active_local if _local_core_sid(x) not in (0,target_id)]
         if conflicting:
             return jsonify({"status":"blocked","error":"different_active_local_nkr_session_exists","count":len(conflicting)}),409
-        try:
-            _nkr_set_local_stop_state(wa,"STOPPING",f"Owner requested recovery/finalize for CoreVault session #{target_id}")
-        except Exception:
-            pass
     wallet_id=_privy_wallet_id_for_user(wa)
     if not wallet_id: return jsonify({"status":"blocked","error":"privy_wallet_id_required"}),409
-    _recovery_jobs_init(); jid=f"recovery-{engine.lower()}-{target_id}-{uuid.uuid4().hex[:12]}"; nowi=now_ts()
-    conn=_db()
+    import hashlib
+    scope = f"{int(chain_id)}:{str(vault_addr).lower()}:{target_id}"
     try:
-        with DB_WRITE_LOCK:
-            conn.execute("INSERT INTO nexus_core_vault_recovery_jobs(job_id,wallet_address,engine,chain_id,vault_address,session_id,raw_status_id,status_label,job_status,step,step_label,receipt_status,created_ts,updated_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(jid,_norm_addr(wa),engine,chain_id,vault_addr,target_id,int(target.get("statusId") or 0),str(target.get("statusLabel") or ""),"QUEUED",0,"QUEUED","not_submitted",nowi,nowi)); conn.commit()
-    finally: conn.close()
-    threading.Thread(target=_run_recovery_job,args=(jid,_norm_addr(wa),engine,chain_id,vault_addr,target,wallet_id),daemon=True,name=f"vault-recovery-{target_id}").start()
+        guard = _process_lock(DB_PATH+".recover-"+hashlib.sha256(scope.encode()).hexdigest()+".lock")
+    except OSError:
+        return err("recovery_coordination_unavailable",503)
+    if guard is None:
+        return err("recovery_already_running",409)
+    started = False
+    try:
+        _recovery_jobs_init()
+        jid=f"recovery-{engine.lower()}-{target_id}-{uuid.uuid4().hex[:12]}"
+        nowi=now_ts()
+        conn=_db()
+        try:
+            with DB_WRITE_LOCK:
+                previous=conn.execute("""SELECT job_id,job_status,receipt_status FROM nexus_core_vault_recovery_jobs
+                    WHERE wallet_address=? AND chain_id=? AND lower(vault_address)=? AND session_id=?
+                    ORDER BY created_ts DESC,rowid DESC LIMIT 1""",
+                    (_norm_addr(wa),chain_id,str(vault_addr).lower(),target_id)).fetchone()
+                if previous and previous[1] in ("PENDING","RUNNING","QUEUED") and previous[2] != "not_submitted":
+                    return jsonify({"status":"blocked","error":"recovery_requires_receipt_review","jobId":previous[0]}),409
+                if previous and previous[1] in ("QUEUED","RUNNING") and previous[2] == "not_submitted":
+                    conn.execute("UPDATE nexus_core_vault_recovery_jobs SET job_status='FAILED',step_label='INTERRUPTED_BEFORE_SUBMIT',updated_ts=? WHERE job_id=?",(nowi,previous[0]))
+                conn.execute("INSERT INTO nexus_core_vault_recovery_jobs(job_id,wallet_address,engine,chain_id,vault_address,session_id,raw_status_id,status_label,job_status,step,step_label,receipt_status,created_ts,updated_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(jid,_norm_addr(wa),engine,chain_id,vault_addr,target_id,int(target.get("statusId") or 0),str(target.get("statusLabel") or ""),"QUEUED",0,"QUEUED","not_submitted",nowi,nowi)); conn.commit()
+        finally:
+            conn.close()
+        def run_locked():
+            with guard:
+                if engine == "NKR":
+                    try:
+                        _nkr_set_local_stop_state(wa,"STOPPING",f"Owner requested recovery/finalize for CoreVault session #{target_id}")
+                    except Exception:
+                        pass
+                _run_recovery_job(jid,_norm_addr(wa),engine,chain_id,vault_addr,target,wallet_id)
+        try:
+            threading.Thread(target=run_locked,daemon=True,name=f"vault-recovery-{target_id}").start()
+            started = True
+        except Exception:
+            _recovery_job_write(jid,job_status="FAILED",step_label="THREAD_START_FAILED",receipt_status="not_submitted")
+            return err("recovery_start_failed",503)
+    finally:
+        if not started:
+            guard.close()
     return jsonify({"status":"accepted","mode":"execute","jobId":jid,"sessionId":target_id,"job":_recovery_job_get(jid,wa),"ts":now_ts()}),202
 
 
@@ -7813,28 +7840,126 @@ GRID_MAX_HISTORY = int(os.getenv('NEXUS_GRID_MAX_HISTORY', '500'))
 _GRID_PERSIST_LOCK = threading.Lock()
 _GRID_EXEC_LOCK = threading.RLock()  # serialize tick/start/stop mutations so tick/order state stays monotonic
 
-def _grid_state_load() -> dict:
-    if not os.path.exists(GRID_STATE_PATH):
-        return {}
+def _process_lock(path, wait=False):
+    """Keep the descriptor open for the whole operation. The OS releases it on exit."""
+    import errno
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    handle = open(path, "a+b")
     try:
-        with open(GRID_STATE_PATH, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(handle.fileno()).st_size == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        return handle
+    except OSError as exc:
+        handle.close()
+        if not wait and exc.errno in (errno.EACCES, errno.EAGAIN):
+            return None
+        raise
+    except BaseException:
+        handle.close()
+        raise
+
+
+_GRID_LOCAL_BASE = {}
+_GRID_DISK_BASE = {}
+
+
+def _grid_read_snapshot():
+    try:
+        with open(GRID_STATE_PATH, "r", encoding="utf-8") as src:
+            data = json.load(src)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), dict) for k in ("GRID_SESSIONS","GRID_CONFIGS")):
+        raise ValueError("invalid_grid_snapshot")
+    return data
+
+
+def _grid_state_load() -> dict:
+    global _GRID_LOCAL_BASE, _GRID_DISK_BASE
+    import copy
+    try:
+        with _process_lock(GRID_STATE_PATH+".lock", wait=True):
+            data = _grid_read_snapshot()
+        _GRID_LOCAL_BASE = copy.deepcopy(data)
+        _GRID_DISK_BASE = copy.deepcopy(data)
+        return data
+    except Exception as exc:
+        print("[WARN] grid_state_load failed:", type(exc).__name__)
         return {}
 
-def _grid_state_save(state: dict) -> None:
+
+def _grid_state_save(state: dict, reset=False) -> bool:
+    import tempfile
+    global _GRID_LOCAL_BASE, _GRID_DISK_BASE
+    tmp = None
     try:
-        # Ensure persistent directory exists (Render disk mounts at /data)
-        dirpath = os.path.dirname(GRID_STATE_PATH) or '.'
-        os.makedirs(dirpath, exist_ok=True)
-        tmp = GRID_STATE_PATH + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(state, f, ensure_ascii=False)
-        os.replace(tmp, GRID_STATE_PATH)
-    except Exception as e:
-        # best-effort persistence; never crash the API because of IO
-        print('[WARN] grid_state_save failed:', e)
+        local = json.loads(json.dumps(state, ensure_ascii=False, allow_nan=False))
+        directory = os.path.dirname(GRID_STATE_PATH) or "."
+        with _process_lock(GRID_STATE_PATH+".lock", wait=True):
+            disk = _grid_read_snapshot()
+            conflicts = set()
+            missing = object()
+            sections = ("GRID_SESSIONS","GRID_CONFIGS")
+            changes = {}
+            for section in sections:
+                old = _GRID_LOCAL_BASE.get(section,{})
+                current = local[section]
+                stored = disk.setdefault(section,{})
+                base = _GRID_DISK_BASE.get(section,{})
+                changes[section] = {k for k in set(old) | set(current) if old.get(k,missing) != current.get(k,missing)}
+                for k in changes[section]:
+                    if stored.get(k,missing) != base.get(k,missing) and stored.get(k,missing) != current.get(k,missing):
+                        conflicts.add(k)
+            if conflicts and not reset:
+                print("[WARN] grid_state_save stale snapshot; conflicting items:",len(conflicts))
+                for section in sections:
+                    changes[section] -= conflicts
+                    for k in conflicts:
+                        if k in _GRID_LOCAL_BASE.get(section,{}):
+                            local[section][k] = _GRID_LOCAL_BASE[section][k]
+                        else:
+                            local[section].pop(k,None)
+                if not any(changes.values()):
+                    return False
+            for section in sections:
+                if reset:
+                    disk[section] = {}
+                    continue
+                for k in changes[section]:
+                    if k in local[section]:
+                        disk[section][k] = local[section][k]
+                    else:
+                        disk[section].pop(k,None)
+            with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=directory,
+                    prefix=".nexus-grid-",suffix=".tmp",delete=False) as out:
+                tmp = out.name
+                json.dump(disk,out,ensure_ascii=False,allow_nan=False)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp,GRID_STATE_PATH)
+            tmp = None
+            # Only advance the baseline for values this process actually observed.
+            _GRID_LOCAL_BASE = local
+            _GRID_DISK_BASE = local
+            return reset or not conflicts
+    except Exception as exc:
+        print("[WARN] grid_state_save failed:",type(exc).__name__)
+        return False
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
 
 def _trim_grid_session(sess: dict) -> dict:
     """Keep OPEN orders always; cap non-OPEN order history + fills to GRID_MAX_HISTORY."""
@@ -7853,9 +7978,9 @@ def _trim_grid_session(sess: dict) -> dict:
     return sess
 
 
-def _persist_grid_state() -> None:
+def _persist_grid_state() -> bool:
     with _GRID_PERSIST_LOCK:
-        _grid_state_save({'GRID_SESSIONS': GRID_SESSIONS, 'GRID_CONFIGS': GRID_CONFIGS})
+        return _grid_state_save({'GRID_SESSIONS': GRID_SESSIONS, 'GRID_CONFIGS': GRID_CONFIGS})
 # -------------------------
 # Persistence (SQLite) + Token utilities
 # -------------------------
@@ -26114,9 +26239,11 @@ def api_grid_reset_all():
     _, denied = _require_owner_system_info()
     if denied:
         return denied
-    GRID_SESSIONS.clear()
-    GRID_CONFIGS.clear()
-    _persist_grid_state()
+    with _GRID_EXEC_LOCK, _GRID_PERSIST_LOCK:
+        if not _grid_state_save({"GRID_SESSIONS": {}, "GRID_CONFIGS": {}}, reset=True):
+            return err("grid_reset_persistence_failed", 503)
+        GRID_SESSIONS.clear()
+        GRID_CONFIGS.clear()
     return jsonify({"status":"ok","reset_all": True, "ts": now_ts()})
 
 @app.route("/api/grid/ui/state", methods=["GET", "POST"])
@@ -49760,7 +49887,33 @@ def _nkr_live_worker_cycle() -> None:
             )
 
 
+_NKR_WORKER_LEADER_PID = None
+
+
 def _nkr_live_worker_loop() -> None:
+    """Only the process holding the shared disk lock may run trading cycles."""
+    global _NKR_WORKER_LEADER_PID, _NKR_LIVE_WORKER_LAST_STAGE
+    while True:
+        try:
+            guard = _process_lock(DB_PATH + ".nkr-trader.lock")
+        except OSError as exc:
+            print("[WARN] worker coordination unavailable:", type(exc).__name__)
+            _NKR_LIVE_WORKER_LAST_STAGE = "coordination_unavailable"
+            time.sleep(5)
+            continue
+        if guard is None:
+            _NKR_LIVE_WORKER_LAST_STAGE = "standby"
+            time.sleep(2)
+            continue
+        with guard:
+            _NKR_WORKER_LEADER_PID = os.getpid()
+            try:
+                return _nkr_live_leader_loop()
+            finally:
+                _NKR_WORKER_LEADER_PID = None
+
+
+def _nkr_live_leader_loop() -> None:
     """Permanent in-process NKR loop with independent heartbeat diagnostics.
 
     Heartbeat and cycle timestamps are deliberately separate from session timestamps
@@ -49841,7 +49994,7 @@ def _nkr_live_health_heartbeat_loop() -> None:
     while True:
         try:
             worker = _NKR_LIVE_WORKER_THREAD
-            if worker is not None and worker.is_alive():
+            if _NKR_WORKER_LEADER_PID == os.getpid() and worker is not None and worker.is_alive():
                 nowi = int(time.time())
                 _NKR_LIVE_WORKER_LAST_HEARTBEAT = nowi
                 stage = str(_NKR_LIVE_WORKER_LAST_STAGE or "running")
@@ -49896,19 +50049,7 @@ def _ensure_nkr_live_worker_started() -> None:
         _NKR_LIVE_WORKER_THREAD = thread
         _NKR_LIVE_WORKER_STARTED = True
         _ensure_nkr_live_health_heartbeat_started()
-        # ENGINE-455/459: publish startup immediately. This is diagnostics-only and makes
-        # liveness visible across Gunicorn workers before the first full market cycle ends.
-        try:
-            _now = int(time.time())
-            _startup_meta = dict(
-                worker_heartbeat_ts=_now, worker_thread_name=thread.name,
-                worker_last_stage="thread_started", worker_loop_count=_NKR_LIVE_WORKER_LOOP_COUNT,
-                worker_process_pid=os.getpid(),
-            )
-            _live_engine_mark("NKR", **_startup_meta)
-            _live_engine_mark("TRADER", **_startup_meta)
-        except Exception:
-            pass
+        # The elected worker publishes its own heartbeat when the first cycle starts.
 
 
 def _nkr_session_matches_control_target(sess: dict, target_id: str, target_chain: str = "") -> bool:
