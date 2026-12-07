@@ -52928,6 +52928,9 @@ def _engine_history_init():
                     UNIQUE(wallet_address, engine, event_key)
                 )
             """)
+            conn.execute("""CREATE TABLE IF NOT EXISTS nexus_exit_results(
+                wallet TEXT NOT NULL,engine TEXT NOT NULL,chain_id INTEGER NOT NULL,tx TEXT NOT NULL,
+                result_json TEXT NOT NULL, PRIMARY KEY(wallet,engine,chain_id,tx))""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_engine_history_wallet_engine_ts ON nexus_engine_event_history(wallet_address, engine, event_ts DESC)")
             conn.commit()
         finally:
@@ -53099,7 +53102,7 @@ def _history_swap_basis(logs, vault, sid, tx, stable, asset, decimals):
     return result
 
 
-def _history_check_exit(wallet, engine, cid, tx, item):
+def _history_check_exit(wallet, engine, cid, tx, item, deadline=None):
     # Use only the authenticated wallet's registered operation and session.
     conn = _db()
     try:
@@ -53131,14 +53134,67 @@ def _history_check_exit(wallet, engine, cid, tx, item):
     if not receipt or int(receipt["status"],16) != 1 or receipt["transactionHash"].lower() != creation.lower():
         return None
     start, end = int(receipt["blockNumber"],16), item["blockNumber"]
-    if not 0 <= end - start < 2000:
+    if not 0 <= end - start < 16000:
         return None
-    logs = _rpc_call(cid,"eth_getLogs",[dict(address=vault, fromBlock=hex(start), toBlock=hex(end),
-        topics=[_NKR_TRADE_EXECUTED_TOPIC, "0x"+format(sid,"064x")])])
+    logs = []
+    for lo in range(start,end+1,2000):
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        hi = min(end,lo+1999)
+        part = _rpc_call(cid,"eth_getLogs",[dict(address=vault, fromBlock=hex(lo), toBlock=hex(hi),
+            topics=[_NKR_TRADE_EXECUTED_TOPIC, "0x"+format(sid,"064x")])])
+        if not isinstance(part,list) or len(part) >= 1000:
+            return None
+        if any(not lo <= int(entry["blockNumber"],16) <= hi for entry in part):
+            return None
+        logs.extend(part)
+    matches = [entry for entry in logs if entry["transactionHash"].lower() == tx]
+    if len(matches) != 1 or int(matches[0]["blockNumber"],16) != end:
+        return None
+    actual = matches[0]
+    data = actual["data"].removeprefix("0x")
+    if ("0x"+actual["topics"][3][-40:].lower() != asset or "0x"+data[24:64].lower() != stable
+            or str(int(data[64:128],16)) != trades[0]["amountInRaw"]
+            or str(int(data[128:192],16)) != trades[0]["amountOutRaw"]
+            or (item.get("receiptBlockHash") and actual.get("blockHash") != item["receiptBlockHash"])):
+        return None
     result = _history_swap_basis(logs,vault,sid,tx,stable,asset,_nexus_wallet_swap_decimals(cid,stable))
     if result:
-        result["currency"] = symbol
+        result.update(currency=symbol, vault=vault, sessionId=str(sid), creationTx=creation.lower(),
+                      blockNumber=end, blockHash=item.get("receiptBlockHash"), checkedAt=int(time.time()))
     return result
+
+
+def _history_saved_results(wallet, engine, changes=None):
+    # One row per registered exit. No client payload is ever used as a cached result.
+    conn = _db()
+    try:
+        if changes is not None:
+            with DB_WRITE_LOCK:
+                for (cid,tx), result in changes.items():
+                    key = (wallet.lower(),engine,cid,tx.lower())
+                    if result is None:
+                        conn.execute("DELETE FROM nexus_exit_results WHERE wallet=? AND engine=? AND chain_id=? AND tx=?",key)
+                    elif re.fullmatch(r"0x[0-9a-fA-F]{64}",str(result.get("blockHash") or "")):
+                        conn.execute("""INSERT INTO nexus_exit_results(wallet,engine,chain_id,tx,result_json)
+                            VALUES(?,?,?,?,?) ON CONFLICT(wallet,engine,chain_id,tx)
+                            DO UPDATE SET result_json=excluded.result_json""",key+(json.dumps(result),))
+                conn.commit()
+            return {}
+        rows = conn.execute("""SELECT r.chain_id,r.tx,r.result_json FROM nexus_exit_results r
+            JOIN nexus_live_core_vault_sessions s ON s.chain_id=r.chain_id AND lower(s.wallet_address)=r.wallet
+            AND upper(s.engine)=r.engine AND lower(s.vault_address)=json_extract(r.result_json,'$.vault')
+            AND s.onchain_session_id=json_extract(r.result_json,'$.sessionId')
+            AND lower(s.tx_hash)=json_extract(r.result_json,'$.creationTx')
+            WHERE r.wallet=? AND r.engine=? AND EXISTS (
+                SELECT 1 FROM nexus_live_operations o WHERE o.chain_id=s.chain_id
+                AND lower(o.wallet_address)=r.wallet AND lower(o.vault_address)=lower(s.vault_address)
+                AND o.onchain_session_id=s.onchain_session_id AND lower(o.tx_hash)=r.tx
+                AND upper(o.op_type) IN ('EXIT','CLOSE') AND upper(o.status) NOT IN ('FAILED','REVERTED','REJECTED','BLOCKED','ERROR'))
+            ORDER BY r.rowid DESC LIMIT 5000""",(wallet.lower(),engine)).fetchall()
+        return {(int(row[0]),row[1]):json.loads(row[2]) for row in rows}
+    finally:
+        conn.close()
 
 
 @app.route("/api/nexus/engine-history", methods=["GET"])
@@ -53242,14 +53298,24 @@ def api_nexus_engine_history_get():
         pass  # Legacy history remains readable even if operation tables are absent.
     events.sort(key=lambda x: int(x.get('ts') or 0), reverse=True)
     events = events[:limit]
-    # BUILD572: opt-in, read-only, bounded receipt verification. No RPC calls
+    cache_status = "ok"
+    try:
+        saved = _history_saved_results(wa,engine)
+    except Exception:
+        saved = {}
+        cache_status = "read_unavailable"
+    changes = {}
+    def result_key(event):
+        return (_nkr_chain_id_from_key(event.get("chain")),str(event.get("txHash") or "").lower())
+    # Bounded verification is opt-in. No RPC calls
     # on periodic history polling. Preserve unverified state on RPC errors.
     if str(request.args.get("verify") or "") == "1":
-        basis_checked = False
+        basis_checked = 0
+        deadline = time.monotonic() + 10
         verified_count = 0
         seen_tx = set()
-        for item in events:
-            if verified_count >= 8:
+        for item in sorted(events,key=lambda e: result_key(e) in saved):
+            if verified_count >= 8 or time.monotonic() >= deadline:
                 break
             tx = str(item.get("txHash") or "")
             cid = _nkr_chain_id_from_key(item.get("chain"))
@@ -53262,7 +53328,14 @@ def api_nexus_engine_history_get():
                 if not isinstance(receipt,dict):
                     item["receiptStatus"] = "PENDING_OR_UNAVAILABLE"
                     continue
-                status = int(str(receipt.get("status") or "0x0"),16)
+                if str(receipt.get("transactionHash") or "").lower() != tx.lower() or receipt.get("status") is None:
+                    item["receiptStatus"] = "PENDING_OR_UNAVAILABLE"
+                    continue
+                status = int(str(receipt["status"]),16)
+                item["receiptBlockHash"] = receipt.get("blockHash")
+                prior = saved.get((cid,tx.lower()))
+                if prior and (status != 1 or prior.get("blockHash") != receipt.get("blockHash")):
+                    changes[(cid,tx.lower())] = None
                 item["receiptStatus"] = "CONFIRMED" if status == 1 else "FAILED"
                 item["onchainConfirmed"] = status == 1
                 item["blockNumber"] = int(str(receipt.get("blockNumber") or "0x0"),16)
@@ -53298,12 +53371,12 @@ def api_nexus_engine_history_get():
                             continue
                 if trades:
                     item["tradeExecutedRaw"] = trades
-                    if not basis_checked and any(str(item.get(k) or "").upper() in ("EXIT","SELL","CLOSE","CLOSED") for k in ("eventType","action","side","status")):
-                        basis_checked = True
+                    if basis_checked < 3 and (not prior or (cid,tx.lower()) in changes) and any(str(item.get(k) or "").upper() in ("EXIT","SELL","CLOSE","CLOSED") for k in ("eventType","action","side","status")):
+                        basis_checked += 1
                         try:
-                            accounting = _history_check_exit(wa,engine,cid,tx.lower(),item)
+                            accounting = _history_check_exit(wa,engine,cid,tx.lower(),item,deadline)
                             if accounting:
-                                item["swapAccounting"] = accounting
+                                changes[(cid,tx.lower())] = accounting
                         except Exception:
                             pass
             except Exception:
@@ -53316,7 +53389,18 @@ def api_nexus_engine_history_get():
             if other and other is not item:
                 for key in ("receiptStatus","onchainConfirmed","blockNumber","gasUsedNative","tradeExecutedRaw"):
                     if key in other: item[key] = other[key]
-    return jsonify({"status":"ok","wallet":_norm_addr(wa),"engine":engine,"events":events,"count":len(events),
+    if changes:
+        try:
+            _history_saved_results(wa,engine,changes)
+        except Exception:
+            cache_status = "write_failed"
+    for item in (events if saved or changes else []):
+        key = result_key(item)
+        result = changes.get(key,saved.get(key))
+        if result and (not item.get("sessionId") or str(item["sessionId"]) == result["sessionId"]):
+            item["swapAccounting"] = result
+            item["accountingSource"] = "CURRENT_CHECK" if key in changes else "SAVED_CHECK"
+    return jsonify({"status":"ok","accountingStorage":cache_status,"wallet":_norm_addr(wa),"engine":engine,"events":events,"count":len(events),
         "historyScope":"RECORDED_BACKEND_AND_CLIENT_EVENTS_NOT_FULL_CHAIN_INDEX", "ts":now_ts()})
 
 
