@@ -2170,7 +2170,7 @@ def api_nexus_live_reservation_recover():
     ENGINE-365: GRID is intentionally excluded. Grid sells only on target price /
     max-loss and has no CoreVault session lifecycle in System Info.
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _require_auth()
     if not wa:
         return err("wallet required", 401)
     body = request.get_json(silent=True) or {}
@@ -36565,31 +36565,22 @@ def _owner_system_info_wallet() -> str:
         or "0x150270ac191ba7caee8f098add651fa9db38b028"
     )
 
-def _request_bearer_wallet() -> str:
-    auth = str(request.headers.get("Authorization") or "").strip()
-    if not auth.lower().startswith("bearer "):
-        return ""
-    token = auth.split(None, 1)[1].strip() if " " in auth else ""
-    return _norm_addr(_try_extract_wallet_from_jwt(token) or "")
-
 def _require_owner_system_info():
     owner = _owner_system_info_wallet()
-    requested = _norm_addr(
-        request.args.get("wallet")
-        or request.args.get("wallet_address")
-        or request.headers.get("X-Wallet-Address")
-        or ""
-    )
-    # ENGINE-142 regression fix:
-    # The current frontend identifies the owner through the connected wallet
-    # parameter/header and does not yet send a verified Privy bearer token.
-    # Restore the previously working wallet-owner check so System Info loads
-    # again. A verified Privy token flow can replace this once frontend and
-    # backend are upgraded together.
-    if not owner or not requested or requested != owner:
+    try:
+        verified = _norm_addr(_capital_route_verified_wallet() or "")
+    except Exception:
+        verified = ""
+    if not verified or not _looks_like_evm_addr(verified):
+        return None, (jsonify({"status": "error", "error": "authentication_required", "ts": now_ts()}), 401)
+    selectors = [request.headers.get("X-Wallet-Address")]
+    for key in ("wallet", "wallet_address"):
+        selectors.extend(request.args.getlist(key))
+    if not owner or verified != owner or any(
+        value is not None and _norm_addr(value) != owner for value in selectors
+    ):
         return None, (jsonify({"status": "error", "error": "owner_only", "ts": now_ts()}), 403)
     return owner, None
-
 
 
 # ENGINE-217: CoreVault V5 Native Final primary session-based live-execution model.
