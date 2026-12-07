@@ -35754,6 +35754,12 @@ def _sim_tick(session: dict, new_price: Optional[float] = None) -> dict:
                     o["status"] = "OPEN"
                     o["sell_pending"] = True
                     o["sell_pending_reason"] = str((o.get("vault_exit") or {}).get("reason") or "vault_exit_not_confirmed")[:240]
+                    if (o.get("vault_exit") or {}).get("attempted"):
+                        _history_worker_issue(session.get("wallet_address"), "GRID",
+                            o.get("chain") or session.get("chain") or "",
+                            session.get("onchain_session_id") or "",
+                            o.get("original_asset") or o.get("symbol") or session.get("item_id") or "",
+                            "SELL", o["sell_pending_reason"], o.get("id") or o.get("order_id") or "")
                     continue
 
                 # ENGINE-476: swap done → FILLED, order leaves open grid list
@@ -48499,6 +48505,7 @@ def _nkr_live_execute_portfolio(wallet: str, live_row: dict, market_rows: list[d
                         _nkr_entry_guard_hold(wallet, live_row, hold_sec=_NKR_LIVE_ENTRY_DUP_HOLD_SEC, state="ENTRY_RESULT_UNCERTAIN")
                 except Exception:
                     pass
+            _history_worker_issue(wallet, engine_name or "NKR", chain_key, sid, sym, action, err)
             # ENGINE-420: any pre-submit / quote / preflight failure skips to the next
             # ranked candidate (DOGE, BNB, …) instead of hard-stopping the whole tick.
             skip_next = (
@@ -48534,6 +48541,9 @@ def _nkr_live_execute_portfolio(wallet: str, live_row: dict, market_rows: list[d
                 wallet, engine_name or "NKR", ev_type,
                 asset=sym, chain=chain_key, action=action, side=action,
                 priceUsd=px, amountUsd=abs(float(delta or 0)), budgetUsd=abs(float(delta or 0)),
+                estimatedGrossUsd=(metrics.get(sym) or {}).get("grossUsd") if ev_type == "EXIT" else None,
+                estimatedExitCostsUsd=(metrics.get(sym) or {}).get("exitCostsUsd") if ev_type == "EXIT" else None,
+                estimatedNetUsd=(metrics.get(sym) or {}).get("netUsd") if ev_type == "EXIT" else None,
                 reason=reason, detail=execution.get("detail") or "",
                 txHash=(result or {}).get("txHash") or (result or {}).get("tx_hash") or (result or {}).get("hash") or "",
                 sessionId=sid, onchainSessionId=sid,
@@ -52952,6 +52962,32 @@ def _engine_history_init():
 
 
 
+def _history_worker_issue(wallet, engine, chain, sid, asset, action, error, order_id=""):
+    """Bound repeated diagnostics, without storing raw provider messages."""
+    try:
+        import hashlib
+        msg = str(error or "").lower()
+        category = "RESULT_UNCERTAIN"
+        for label, markers in (
+            ("REVERTED", ("transaction_reverted", "receipt_status_0", "receipt status 0")),
+            ("QUOTE_ERROR", ("quoter_", "quote_amount", "quote_min_out")),
+            ("PREFLIGHT_ERROR", ("preflight_failed", "not_enabled", "selector_not_allowed", "invalid_live_trade_addresses")),
+            ("POLICY_BLOCKED", ("goplus", "honeypot", "owner_approval", "blocked by")),
+            ("CONFIG_ERROR", ("chain_cfg_failed", "settlement_unresolved", "router_config_decode")),
+        ):
+            if any(x in msg for x in markers):
+                category = label
+                break
+        key = hashlib.sha256(json.dumps([str(x) for x in (
+            chain, sid, asset, action, order_id, category, int(time.time()) // 300
+        )]).encode()).hexdigest()
+        return _engine_history_record(wallet, engine, "EXECUTION_ERROR",
+            eventKey="WORKER_ERROR:" + key, chain=chain, sessionId=sid, slotId=order_id,
+            asset=asset, action=action, reason=category, workerDiagnostic=True)
+    except Exception:
+        return False
+
+
 def _engine_history_record(wallet, engine, event_type, **fields):
     """Write one GRID/NKR/TRADER history row from the live worker (entry/exit)."""
     wa = _norm_addr(wallet or "")
@@ -52999,7 +53035,11 @@ def _engine_history_record(wallet, engine, event_type, **fields):
         "reason": str(fields.get("reason") or fields.get("detail") or "")[:400],
         "txHash": tx,
         "sessionId": sid,
-        "source": "RECORDED_TX" if re.fullmatch(r"0x[0-9a-fA-F]{64}", tx) else "SESSION_STATE",
+        "slotId": str(fields.get("slotId") or ""),
+        "estimatedGrossUsd": measured("estimatedGrossUsd"),
+        "estimatedExitCostsUsd": measured("estimatedExitCostsUsd"),
+        "estimatedNetUsd": measured("estimatedNetUsd"),
+        "source": "WORKER_DIAGNOSTIC" if fields.get("workerDiagnostic") else "RECORDED_TX" if re.fullmatch(r"0x[0-9a-fA-F]{64}", tx) else "SESSION_STATE",
         "onchainConfirmed": False,  # A stored tx hash is not a receipt.
         "date": time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(now_i)),
     }
@@ -53084,12 +53124,12 @@ def api_nexus_engine_history_get():
             has_ops = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nexus_live_operations'").fetchone()
             if has_ops:
                 operations = conn.execute(
-                    "SELECT o.op_type,o.status,o.tx_hash,o.updated_ts,o.chain_id,o.onchain_session_id,o.token_address "
+                    "SELECT o.operation_id,o.op_type,o.status,o.tx_hash,o.updated_ts,o.chain_id,o.onchain_session_id,o.token_address "
                     "FROM nexus_live_operations o JOIN nexus_live_core_vault_sessions s "
                     "ON lower(o.wallet_address)=lower(s.wallet_address) AND o.chain_id=s.chain_id "
                     "AND lower(o.vault_address)=lower(s.vault_address) AND o.onchain_session_id=s.onchain_session_id "
                     "WHERE lower(o.wallet_address)=? AND upper(s.engine)=? "
-                    "AND length(o.tx_hash)=66 ORDER BY o.updated_ts DESC LIMIT 300",
+                    "AND (length(o.tx_hash)=66 OR upper(o.status) IN ('FAILED','ERROR','REVERTED','REJECTED','BLOCKED')) ORDER BY o.updated_ts DESC LIMIT 300",
                     (_norm_addr(wa).lower(), engine),
                 ).fetchall()
             else:
@@ -53098,9 +53138,26 @@ def api_nexus_engine_history_get():
             conn.close()
         known = {(str(e.get('chain') or '').upper(), str(e.get('txHash') or '').lower())
                  for e in events if e.get('txHash')}
+        seen_errors = set()
         for op in operations:
             tx = str(op['tx_hash'] or '')
             chain = {1:'ETH',56:'BNB',137:'POL'}.get(int(op['chain_id'] or 0), str(op['chain_id'] or ''))
+            op_status = str(op['status'] or '').upper()
+            if op_status in ('FAILED','ERROR','REVERTED','REJECTED','BLOCKED'):
+                if not re.fullmatch(r'0x[0-9a-fA-F]{64}', tx):
+                    import hashlib
+                    op_key = "OP_ERROR:" + hashlib.sha256(str(op["operation_id"]).encode()).hexdigest()
+                    if op_key not in seen_errors:
+                        seen_errors.add(op_key)
+                        events.append(dict(eventKey=op_key, eventType="EXECUTION_ERROR", status=op_status,
+                            source="OPERATION_LOG", onchainConfirmed=False, txHash="", chain=chain,
+                            sessionId=str(op["onchain_session_id"] or ""), ts=_nexus_history_epoch_seconds(op["updated_ts"]),
+                            action=str(op["op_type"] or ""), reason="Operation " + op_status))
+                    continue
+                if (chain, tx.lower()) in known:
+                    for item in events:
+                        if (str(item.get("chain") or "").upper(), str(item.get("txHash") or "").lower()) == (chain, tx.lower()):
+                            item["operationStatus"] = op_status
             if (chain, tx.lower()) in known or not re.fullmatch(r'0x[0-9a-fA-F]{64}', tx):
                 continue
             typ = str(op['op_type'] or '').upper()
