@@ -2170,7 +2170,7 @@ def api_nexus_live_reservation_recover():
     ENGINE-365: GRID is intentionally excluded. Grid sells only on target price /
     max-loss and has no CoreVault session lifecycle in System Info.
     """
-    wa = _require_auth()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     body = request.get_json(silent=True) or {}
@@ -9963,7 +9963,7 @@ def api_nexus_trading_aggressive_ack():
     or session.
     """
     body = request.get_json(silent=True) or {}
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     wa = _norm_addr(wa or body.get("wallet") or body.get("wallet_address") or body.get("walletAddress") or "")
     if not _looks_like_evm_addr(wa):
         return err("wallet required for Aggressive risk acknowledgement", 400)
@@ -10042,7 +10042,7 @@ def api_nexus_nkr_aggressive_ack():
     The frontend must still reset consent for every new NKR budget/draft.
     """
     body = request.get_json(silent=True) or {}
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     wa = _norm_addr(wa or body.get("wallet") or body.get("wallet_address") or body.get("walletAddress") or "")
     if not _looks_like_evm_addr(wa):
         return err("wallet required for Nexus NKR Aggressive acknowledgement", 400)
@@ -13562,7 +13562,7 @@ def _grid_add_order_to_sessions(item_id: str, order: dict) -> None:
             _grid_sessions_set(it, sess)
 
 def _get_owned_session(item_id: str, wa: str) -> Optional[dict]:
-    """Return the grid session if it belongs to wallet `wa`. Legacy sessions without owner are treated as owned.
+    """Return the grid session if it belongs to wallet `wa`. Unassigned legacy sessions are excluded.
     Also tolerates item-id variants to keep orders visible across devices/versions.
     """
     for it in _grid_item_variants(item_id):
@@ -13570,12 +13570,8 @@ def _get_owned_session(item_id: str, wa: str) -> Optional[dict]:
         if not isinstance(sess, dict):
             continue
         owner = _norm_addr(sess.get("wallet_address") or "")
-        if not owner or owner == _norm_addr(wa):
+        if owner and owner == _norm_addr(wa):
             return sess
-    return None
-    owner = _norm_addr(sess.get("wallet_address") or "")
-    if not owner or owner == _norm_addr(wa):
-        return sess
     return None
 
 
@@ -16931,7 +16927,7 @@ def api_vault_profit_payout_settings():
 
 @app.route("/api/rotation-sessions/<session_id>", methods=["DELETE"])
 def api_rotation_session_delete(session_id):
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     sid = str(session_id or "").strip()
@@ -17641,7 +17637,7 @@ def api_rotation_sessions():
     The browser is not allowed to create, retain, hydrate or resurrect NKR session
     rows. CoreVault/backend lifecycle data is the single source of truth.
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
 
@@ -18977,16 +18973,9 @@ def _nexus_trading_decide_slot(slot: dict, global_cfg: dict | None = None) -> di
 @app.route("/api/nexus/trading/risk-decision", methods=["POST"])
 def api_nexus_trading_risk_decision():
     body = request.get_json(silent=True) or {}
-    wallet = (
-        body.get("wallet")
-        or body.get("wallet_address")
-        or request.headers.get("X-Wallet-Address")
-        or ""
-    )
-    wa = _norm_addr(wallet)
-    # Keep endpoint useful in local/demo mode even if wallet is not connected yet.
-    if wallet and not _looks_like_evm_addr(wa):
-        return jsonify({"status": "error", "error": "invalid wallet", "wallet": wa, "ts": now_ts()}), 400
+    wa, error_response = _nexus_wallet_from_request()
+    if error_response:
+        return error_response
 
     queue = body.get("queue") if isinstance(body.get("queue"), list) else []
     cfg = body.get("config") if isinstance(body.get("config"), dict) else {}
@@ -19034,16 +19023,9 @@ def api_nexus_trading_risk_decision():
 
 @app.route("/api/nexus/trading/hold-state", methods=["GET", "POST"])
 def api_nexus_trading_hold_state():
-    wallet = (
-        request.args.get("wallet")
-        or request.args.get("wallet_address")
-        or request.headers.get("X-Wallet-Address")
-        or (request.get_json(silent=True) or {}).get("wallet")
-        or ""
-    )
-    wa = _norm_addr(wallet)
-    if not _looks_like_evm_addr(wa):
-        return jsonify({"status": "error", "error": "invalid wallet", "wallet": wa, "ts": now_ts()}), 400
+    wa, error_response = _nexus_wallet_from_request()
+    if error_response:
+        return error_response
 
     body = request.get_json(silent=True) or {}
     conn = _db()
@@ -19200,22 +19182,30 @@ def _nexus_json_load(value, fallback):
     except Exception:
         return fallback
 
+def _session_identity():
+    """Authenticate first, then check every supplied wallet selector."""
+    wa = _grid_verified_user_wallet()
+    if not wa:
+        return ""
+    body = request.get_json(silent=True)
+    for name in ("wallet", "wallet_address", "walletAddress"):
+        values = list(request.args.getlist(name))
+        if isinstance(body, dict) and name in body:
+            values.append(body[name])
+        for value in values:
+            if value is None or value == "":
+                continue
+            if not isinstance(value, str) or _norm_addr(value) != wa:
+                return ""
+    return wa
+
+
 def _nexus_wallet_from_request():
-    body = request.get_json(silent=True) or {}
-    wallet = (
-        request.args.get("wallet")
-        or request.args.get("wallet_address")
-        or request.headers.get("X-Wallet-Address")
-        or request.headers.get("x-wallet-address")
-        or body.get("wallet")
-        or body.get("wallet_address")
-        or body.get("walletAddress")
-        or ""
-    )
-    wa = _norm_addr(wallet)
-    if not wa or not _looks_like_evm_addr(wa):
-        return "", (jsonify({"status": "error", "error": "invalid wallet", "wallet": wa, "ts": now_ts()}), 400)
+    wa = _session_identity()
+    if not wa:
+        return "", (jsonify({"status": "error", "error": "verified_wallet_required", "ts": now_ts()}), 401)
     return wa, None
+
 
 def _nexus_queue_row_to_dict(row) -> dict:
     meta = _nexus_json_load(row["meta_json"], {})
@@ -21241,15 +21231,9 @@ def api_trader_stop_all_live():
 
 @app.route("/api/nexus/trading/state", methods=["GET"])
 def api_nexus_trading_state():
-    wallet = (
-        request.args.get("wallet")
-        or request.args.get("wallet_address")
-        or request.headers.get("X-Wallet-Address")
-        or ""
-    )
-    wa = _norm_addr(wallet)
-    if wallet and not _looks_like_evm_addr(wa):
-        return jsonify({"status": "error", "error": "invalid wallet", "wallet": wa, "ts": now_ts()}), 400
+    wa, error_response = _nexus_wallet_from_request()
+    if error_response:
+        return error_response
     access = _compute_access_status(wa) if wa else _access_apply_strategist_meta(_access_defaults(), None)
     hold_state = _nexus_trading_hold_row_to_dict(None)
     risk_state = _nexus_risk_state_default()
@@ -25956,9 +25940,12 @@ def api_grid_tick():
 @app.route("/api/grid/summary", methods=["GET"])
 def api_grid_summary():
     """Return per-item grid summary incl. PnL and running status."""
+    wa = _session_identity()
+    if not wa:
+        return err("verified_wallet_required", 401)
     out = []
     for item_id, sess in (GRID_SESSIONS or {}).items():
-        if not isinstance(sess, dict):
+        if not isinstance(sess, dict) or _norm_addr(sess.get("wallet_address") or "") != wa:
             continue
         _ensure_pnl(sess)
         out.append({
@@ -25990,7 +25977,7 @@ def api_grid_stop():
         if callable(fn):
             return fn()
 
-    wa = _require_auth()
+    wa = _session_identity()
     if not wa:
         return err("unauthorized", 401)
     item_id = body.get("item") or body.get("item_id")
@@ -26008,7 +25995,7 @@ def api_grid_stop():
             conn_ui.close()
     except Exception:
         pass
-    session = GRID_SESSIONS.get(item_id)
+    session = _get_owned_session(item_id, wa)
     if not isinstance(session, dict):
         return err("grid not started (press Start first)", 404)
 
@@ -26030,7 +26017,8 @@ def api_grid_stop():
             o["cancelled_ts"] = now
     session["stopped"] = True
     session["running"] = False
-    _grid_sessions_set(item_id, _trim_grid_session(session))
+    if GRID_SESSIONS.get(item_id) is session:
+        GRID_SESSIONS[item_id] = _trim_grid_session(session)
     try:
         _grid_sync_session_orders_to_db(session.get("wallet_address") or wa, item_id, session.get("orders") or [], chain=chain_eff or _grid_chain_key(item_id), current_price=session.get("price"))
     except Exception:
@@ -26056,10 +26044,13 @@ def api_grid_stop():
 
 @app.route("/api/grid/stop_all", methods=["POST"])
 def api_grid_stop_all():
-    """Stop ALL grid sessions: cancel OPEN orders, keep history."""
+    """Stop this wallet’s grid sessions: cancel OPEN orders, keep history."""
+    wa = _session_identity()
+    if not wa:
+        return err("verified_wallet_required", 401)
     now = now_ts()
     for item_id, session in (GRID_SESSIONS or {}).items():
-        if not isinstance(session, dict):
+        if not isinstance(session, dict) or _norm_addr(session.get("wallet_address") or "") != wa:
             continue
         for o in session.get("orders") or []:
             if isinstance(o, dict) and o.get("status") == "OPEN":
@@ -26076,7 +26067,7 @@ def api_grid_stop_all():
                     pass
                 o["cancelled_ts"] = now
         session["stopped"] = True
-        _grid_sessions_set(item_id, _trim_grid_session(session))
+        GRID_SESSIONS[item_id] = _trim_grid_session(session)
     _persist_grid_state()
     return jsonify({"status":"ok","stopped_all": True, "ts": now})
 
@@ -26088,20 +26079,23 @@ def api_grid_history_clear():
       { "all": true } -> clears FILLED/EXPIRED/CANCELLED + fills for all items (keeps OPEN)
       { "item": "BTC" } -> same but only one item
     """
+    wa = _session_identity()
+    if not wa:
+        return err("verified_wallet_required", 401)
     body = request.get_json(silent=True) or {}
     item = body.get("item")
     clear_all = bool(body.get("all", False)) or (item is None and bool(body.get("clear_all", False)))
 
     def _clear_one(item_id: str):
         sess = GRID_SESSIONS.get(item_id)
-        if not isinstance(sess, dict):
+        if not isinstance(sess, dict) or _norm_addr(sess.get("wallet_address") or "") != wa:
             return
         orders = sess.get("orders") if isinstance(sess.get("orders"), list) else []
         open_orders = [o for o in orders if isinstance(o, dict) and o.get("status") == "OPEN"]
         sess["orders"] = open_orders
         sess["fills"] = []
         sess.pop("filled_now", None)
-        _grid_sessions_set(item_id, sess)
+        GRID_SESSIONS[item_id] = sess
 
     if clear_all:
         for item_id in list((GRID_SESSIONS or {}).keys()):
@@ -26117,6 +26111,9 @@ def api_grid_history_clear():
 @app.route("/api/grid/reset_all", methods=["POST"])
 def api_grid_reset_all():
     """Hard reset: delete ALL sessions and configs."""
+    _, denied = _require_owner_system_info()
+    if denied:
+        return denied
     GRID_SESSIONS.clear()
     GRID_CONFIGS.clear()
     _persist_grid_state()
@@ -26124,7 +26121,7 @@ def api_grid_reset_all():
 
 @app.route("/api/grid/ui/state", methods=["GET", "POST"])
 def api_grid_ui_state():
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return jsonify({"status": "error", "error": "unauthorized", "ts": now_ts()}), 401
 
@@ -26149,7 +26146,7 @@ def api_grid_ui_state():
 
 @app.route("/api/grid/init", methods=["GET"])
 def api_grid_init():
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return jsonify({"status": "error", "error": "unauthorized", "ts": now_ts()}), 401
 
@@ -26242,7 +26239,7 @@ def api_grid_orders():
     SQLite grid_orders is the single source of truth for the UI.
     GRID_SESSIONS can still hold runtime/tick data, but never decides visible order state.
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
 
     if not wa:
         item_id = request.args.get("item") or request.args.get("item_id")
@@ -26658,6 +26655,12 @@ def api_grid_config():
         return err("missing 'item' query param", 400)
 
     item_id = str(item_id)
+    wa = _session_identity()
+    if not wa:
+        return err("verified_wallet_required", 401)
+    current = GRID_SESSIONS.get(item_id)
+    if not isinstance(current, dict) or _norm_addr(current.get("wallet_address") or "") != wa:
+        return err("grid session not found", 404)
     cfg = GRID_CONFIGS.get(item_id)
     if not cfg:
         return err("no config for item (start grid first)", 404)
@@ -42588,7 +42591,7 @@ def _nkr_get_wallet_bundle(wa: str) -> dict:
 
 @app.route("/api/nkr/state", methods=["GET", "POST"])
 def api_nkr_state():
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     if request.method == "POST":
@@ -42629,7 +42632,7 @@ def api_nkr_state():
 @app.route("/api/nkr/bridge/plan", methods=["GET"])
 def api_nkr_bridge_plan():
     """NKR internal USDC bridge: free capital by chain + planned bridge jobs."""
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     free = _nkr_usdc_free_by_chain(wa)
@@ -49984,7 +49987,7 @@ def _nkr_session_matches_control_target(sess: dict, target_id: str, target_chain
 
 @app.route("/api/nkr/control", methods=["POST"])
 def api_nkr_control():
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     body = request.get_json(silent=True) or {}
@@ -50250,7 +50253,7 @@ def api_nkr_mode_update():
     Also persists the mode into user app-state UI so the live Strategist worker
     reads the same rules on the next tick (entry score, reserve, release bands).
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     body = request.get_json(silent=True) or {}
@@ -50390,7 +50393,7 @@ def api_nkr_capital_topup():
     - Updates only that session's local budget; reads on-chain sessionOf for confirmation snapshot
     - Works for NKR and Trader
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     body = request.get_json(silent=True) or {}
@@ -50664,7 +50667,7 @@ def api_nexus_panic_protect():
     Future live mode: this is the single guard point where the executor must prefer safe exit/sell-to-stable
     over continuing strategies. This endpoint never requires private keys and never sends txs in this backend.
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     nowi = _nkr_now_ms()
@@ -52832,7 +52835,7 @@ def api_nkr_executor_tick():
     This keeps NKR behavior out of UI-only state and aligns it with Trader-style
     backend session processing.
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     body = request.get_json(silent=True) or {}
