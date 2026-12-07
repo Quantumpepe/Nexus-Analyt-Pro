@@ -537,9 +537,10 @@ def _live_op_reserve(
             if biz[0] in {"ENTRY", "EXIT", "START_CLOSING", "FINALIZE"}:
                 pending_trade = conn.execute(
                     "SELECT 1 FROM nexus_live_operations WHERE wallet_address=? AND chain_id=? "
-                    "AND vault_address=? AND onchain_session_id=? AND op_type IN ('ENTRY','EXIT') "
+                    "AND vault_address=? AND onchain_session_id=? "
                     "AND status IN ('SUBMITTING','CONFIRMING','RECOVERING') "
-                    "AND privy_idempotency_key LIKE 'nt574-%' LIMIT 1", biz[1:5],
+                    "AND (op_type IN ('START_CLOSING','FINALIZE') OR "
+                    "(op_type IN ('ENTRY','EXIT') AND privy_idempotency_key LIKE 'nt574-%')) LIMIT 1", biz[1:5],
                 ).fetchone()
                 if pending_trade:
                     return None
@@ -667,6 +668,19 @@ def _live_op_update(operation_id: str, status: str, **fields) -> bool:
             if fields.get("expected_status") is not None:
                 where += " AND status=?"
                 vals.append(str(fields["expected_status"]).upper())
+            if fields.get("lifecycle_claim"):
+                where += " AND op_type IN ('START_CLOSING','FINALIZE') AND expires_ts>? "
+                vals.append(nowi)
+                where += (
+                    "AND NOT EXISTS (SELECT 1 FROM nexus_live_operations AS other "
+                    "WHERE other.operation_id<>nexus_live_operations.operation_id "
+                    "AND other.wallet_address=nexus_live_operations.wallet_address "
+                    "AND other.chain_id=nexus_live_operations.chain_id "
+                    "AND other.vault_address=nexus_live_operations.vault_address "
+                    "AND other.onchain_session_id=nexus_live_operations.onchain_session_id "
+                    "AND other.op_type IN ('ENTRY','EXIT','START_CLOSING','FINALIZE') "
+                    "AND other.status IN ('SUBMITTING','CONFIRMING','RECOVERING'))"
+                )
             cur = conn.execute(
                 f"UPDATE nexus_live_operations SET {', '.join(sets)} WHERE {where}",
                 tuple(vals),
@@ -1124,7 +1138,7 @@ def _finalize_one_live_session(wallet: str, engine: str, row: dict, *, allow_ear
             _live_engine_mark(eng, status="closing", decision="STOPPING", reason="User stop: closing mode entered", pending_tx="submitting")
             try:
                 if not _live_op_update(close_op_id, "RECOVERING", request_body_hash=body_hash, privy_idempotency_key=ref,
-                                       expires_ts=int(time.time()) + 300, expected_attempt=close_attempt, expected_status="RESERVED"):
+                                       expires_ts=int(time.time()) + 300, expected_attempt=close_attempt, expected_status="RESERVED", lifecycle_claim=True):
                     raise RuntimeError("start_closing_reservation_lost")
                 sent = _privy_send_delegated_transaction(wallet_id, {
                     "from": _norm_addr(wallet), "to": vault,
@@ -1205,7 +1219,7 @@ def _finalize_one_live_session(wallet: str, engine: str, row: dict, *, allow_ear
             ref = _live_op_privy_key(finalize_op_id, body_hash, attempt=finalize_attempt)
             try:
                 if not _live_op_update(finalize_op_id, "RECOVERING", request_body_hash=body_hash, privy_idempotency_key=ref,
-                                       expires_ts=int(time.time()) + 300, expected_attempt=finalize_attempt, expected_status="RESERVED"):
+                                       expires_ts=int(time.time()) + 300, expected_attempt=finalize_attempt, expected_status="RESERVED", lifecycle_claim=True):
                     raise RuntimeError("finalize_reservation_lost")
                 sent = _privy_send_delegated_transaction(wallet_id, {
                     "from": _norm_addr(wallet), "to": vault,
@@ -49011,6 +49025,15 @@ def _live_ops_reconcile_confirming(limit: int = 40) -> dict:
     out = {"checked": 0, "succeeded": 0, "failed": 0, "pending": 0, "errors": []}
     conn = _db()
     try:
+        with DB_WRITE_LOCK:
+            nowi = int(time.time())
+            conn.execute(
+                "UPDATE nexus_live_operations SET status='RECOVERING', updated_ts=?, "
+                "error_text='lifecycle_broadcast_unconfirmed' "
+                "WHERE op_type IN ('START_CLOSING','FINALIZE') AND status IN ('SUBMITTING','CONFIRMING') "
+                "AND expires_ts<=?", (nowi, nowi),
+            )
+            conn.commit()
         rows = conn.execute(
             "SELECT * FROM nexus_live_operations "
             "WHERE status IN ('CONFIRMING','RECOVERING') AND tx_hash IS NOT NULL AND length(tx_hash)>=10 "
@@ -49038,6 +49061,9 @@ def _live_ops_reconcile_confirming(limit: int = 40) -> dict:
             continue
         if str(row.get("op_type") or "").upper() in {"START_CLOSING", "FINALIZE"}:
             if not (_lifecycle_receipt_matches(receipt, txh, 0) or _lifecycle_receipt_matches(receipt, txh, 1)):
+                # Rotate unresolved rows to avoid starving later receipt checks.
+                _live_op_update(oid, "RECOVERING", expected_attempt=int(row.get("attempt") or 1),
+                                expected_status=row.get("status"))
                 out["pending"] += 1
                 continue
             succeeded = _lifecycle_receipt_matches(receipt, txh, 1)
