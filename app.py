@@ -519,6 +519,8 @@ def _live_op_reserve(
             conn.execute(
                 "UPDATE nexus_live_operations SET status='ABORTED', updated_ts=?, error_text='expired_without_completion' "
                 "WHERE status IN ('RESERVED','SUBMITTING') AND expires_ts<=? "
+                "AND (op_type NOT IN ('START_CLOSING','FINALIZE') OR (status='RESERVED' "
+                "AND COALESCE(privy_idempotency_key,'')='' AND COALESCE(request_body_hash,'')='')) "
                 "AND (tx_hash IS NULL OR tx_hash='' OR tx_hash='0x')",
                 (nowi, nowi),
             )
@@ -562,6 +564,10 @@ def _live_op_reserve(
                 # exactly-once protection for SUCCEEDED/in-flight operations.
                 if st in {"FAILED", "ABORTED"}:
                     retry_op_id = str(existing["operation_id"] or "").strip()
+                    if biz[0] in {"START_CLOSING", "FINALIZE"} and (existing["privy_idempotency_key"] or existing["tx_hash"]) and not str(existing["error_text"] or "").startswith("lifecycle_receipt_reverted:"):
+                        conn.execute("UPDATE nexus_live_operations SET status='RECOVERING', updated_ts=?, completed_ts=NULL WHERE operation_id=?", (nowi, retry_op_id))
+                        conn.commit()
+                        return None
                     retry_attempt = max(1, int(existing["attempt"] or 1)) + 1
                     conn.execute(
                         "UPDATE nexus_live_operations SET status='RESERVED', attempt=?, "
@@ -658,6 +664,9 @@ def _live_op_update(operation_id: str, status: str, **fields) -> bool:
             if fields.get("expected_attempt") is not None:
                 where += " AND attempt=?"
                 vals.append(int(fields["expected_attempt"]))
+            if fields.get("expected_status") is not None:
+                where += " AND status=?"
+                vals.append(str(fields["expected_status"]).upper())
             cur = conn.execute(
                 f"UPDATE nexus_live_operations SET {', '.join(sets)} WHERE {where}",
                 tuple(vals),
@@ -1114,22 +1123,24 @@ def _finalize_one_live_session(wallet: str, engine: str, row: dict, *, allow_ear
             ref = _live_op_privy_key(close_op_id, body_hash, attempt=close_attempt)
             _live_engine_mark(eng, status="closing", decision="STOPPING", reason="User stop: closing mode entered", pending_tx="submitting")
             try:
-                _live_op_update(close_op_id, "SUBMITTING", request_body_hash=body_hash, privy_idempotency_key=ref,
-                                expires_ts=int(time.time()) + 300)
+                if not _live_op_update(close_op_id, "RECOVERING", request_body_hash=body_hash, privy_idempotency_key=ref,
+                                       expires_ts=int(time.time()) + 300, expected_attempt=close_attempt, expected_status="RESERVED"):
+                    raise RuntimeError("start_closing_reservation_lost")
                 sent = _privy_send_delegated_transaction(wallet_id, {
                     "from": _norm_addr(wallet), "to": vault,
                     "data": close_data, "value": "0x0"
                 }, ref, chain_id=chain_id)
                 close_tx = str(sent.get("hash") or sent.get("txHash") or "")
-                _live_op_update(close_op_id, "CONFIRMING", tx_hash=close_tx, expires_ts=int(time.time()) + 180)
-                _privy_wait_receipt(close_tx, timeout_sec=45, chain_id=chain_id)
-                _live_op_update(close_op_id, "SUCCEEDED", tx_hash=close_tx)
+                _live_op_update(close_op_id, "RECOVERING", tx_hash=close_tx, expires_ts=int(time.time()) + 180,
+                                expected_attempt=close_attempt, expected_status="RECOVERING")
+                receipt = _privy_wait_receipt(close_tx, timeout_sec=45, chain_id=chain_id)
+                if not _lifecycle_receipt_matches(receipt, close_tx, 1):
+                    raise RuntimeError("start_closing_receipt_unverified")
+                _live_op_update(close_op_id, "SUCCEEDED", tx_hash=close_tx,
+                                expected_attempt=close_attempt, expected_status="RECOVERING")
                 status_id = 3
-            except Exception as close_exc:
-                try:
-                    _live_op_update(close_op_id, "FAILED", tx_hash=close_tx, error_text=str(close_exc)[:900])
-                except Exception:
-                    pass
+            except Exception:
+                # Uncertain broadcasts stay RECOVERING, even without a hash.
                 raise
 
     exit_result = {"executed": False, "txHash": "", "amountIn": 0, "amountOut": 0}
@@ -1193,22 +1204,24 @@ def _finalize_one_live_session(wallet: str, engine: str, row: dict, *, allow_ear
             finalize_attempt = max(1, int(fin_op.get("attempt") or 1))
             ref = _live_op_privy_key(finalize_op_id, body_hash, attempt=finalize_attempt)
             try:
-                _live_op_update(finalize_op_id, "SUBMITTING", request_body_hash=body_hash, privy_idempotency_key=ref,
-                                expires_ts=int(time.time()) + 300)
+                if not _live_op_update(finalize_op_id, "RECOVERING", request_body_hash=body_hash, privy_idempotency_key=ref,
+                                       expires_ts=int(time.time()) + 300, expected_attempt=finalize_attempt, expected_status="RESERVED"):
+                    raise RuntimeError("finalize_reservation_lost")
                 sent = _privy_send_delegated_transaction(wallet_id, {
                     "from": _norm_addr(wallet), "to": vault,
                     "data": fin_data, "value": "0x0"
                 }, ref, chain_id=chain_id)
                 finalize_tx = str(sent.get("hash") or sent.get("txHash") or "")
                 _live_engine_mark(eng, status="closing", decision="FINALIZING", reason="All assets sold; finalizing session", pending_tx=finalize_tx or "submitted")
-                _live_op_update(finalize_op_id, "CONFIRMING", tx_hash=finalize_tx, expires_ts=int(time.time()) + 180)
-                _privy_wait_receipt(finalize_tx, timeout_sec=90, chain_id=chain_id)
-                _live_op_update(finalize_op_id, "SUCCEEDED", tx_hash=finalize_tx)
-            except Exception as fin_exc:
-                try:
-                    _live_op_update(finalize_op_id, "FAILED", tx_hash=finalize_tx, error_text=str(fin_exc)[:900])
-                except Exception:
-                    pass
+                _live_op_update(finalize_op_id, "RECOVERING", tx_hash=finalize_tx, expires_ts=int(time.time()) + 180,
+                                expected_attempt=finalize_attempt, expected_status="RECOVERING")
+                receipt = _privy_wait_receipt(finalize_tx, timeout_sec=90, chain_id=chain_id)
+                if not _lifecycle_receipt_matches(receipt, finalize_tx, 1):
+                    raise RuntimeError("finalize_receipt_unverified")
+                _live_op_update(finalize_op_id, "SUCCEEDED", tx_hash=finalize_tx,
+                                expected_attempt=finalize_attempt, expected_status="RECOVERING")
+            except Exception:
+                # Preserve request identity until receipt verification.
                 raise
 
     after = _eth_call(chain_id, vault, _core_selector("sessionOf(uint256)") + _uint_to_32(sid))
@@ -48977,6 +48990,17 @@ def _nkr_finalize_closing_session_async(wallet: str, row: dict) -> bool:
 
 
 
+def _lifecycle_receipt_matches(receipt, tx_hash, expected_status):
+    try:
+        txh = str(tx_hash or "").lower()
+        return (isinstance(receipt, dict) and re.fullmatch(r"0x[0-9a-f]{64}", txh) is not None
+                and str(receipt.get("transactionHash") or "").lower() == txh
+                and receipt.get("status") is not None
+                and int(str(receipt["status"]), 16) == expected_status)
+    except (TypeError, ValueError):
+        return False
+
+
 def _live_ops_reconcile_confirming(limit: int = 40) -> dict:
     """ENGINE-370: finish CONFIRMING/RECOVERING ops by receipt (Privy timeout recovery).
 
@@ -49011,6 +49035,20 @@ def _live_ops_reconcile_confirming(limit: int = 40) -> dict:
         except Exception as exc:
             out["pending"] += 1
             out["errors"].append(f"{oid}:rpc:{str(exc)[:80]}")
+            continue
+        if str(row.get("op_type") or "").upper() in {"START_CLOSING", "FINALIZE"}:
+            if not (_lifecycle_receipt_matches(receipt, txh, 0) or _lifecycle_receipt_matches(receipt, txh, 1)):
+                out["pending"] += 1
+                continue
+            succeeded = _lifecycle_receipt_matches(receipt, txh, 1)
+            try:
+                changed = _live_op_update(oid, "SUCCEEDED" if succeeded else "FAILED", tx_hash=txh,
+                    error_text="" if succeeded else "lifecycle_receipt_reverted:" + txh,
+                    expected_attempt=int(row.get("attempt") or 1), expected_status=row.get("status"))
+                if changed:
+                    out["succeeded" if succeeded else "failed"] += 1
+            except Exception:
+                out["errors"].append(f"{oid}:lifecycle_receipt_update_failed")
             continue
         if not receipt:
             # ENGINE-401: a stored hash is not proof that the transaction was ever
