@@ -53108,7 +53108,7 @@ def api_nexus_engine_history_get():
                       'START_CLOSING':'SESSION_CLOSING', 'CLOSE':'EXIT'}.get(typ, 'ONCHAIN_OPERATION')
             if typ not in ('ENTRY','EXIT','CLOSE','FINALIZE','START_CLOSING'):
                 continue
-            events.append({'eventKey':f'CHAIN:{chain}:{tx.lower()}', 'eventType':mapped, 'status':mapped,
+            events.append({'eventKey':f'CHAIN:{chain}:{tx.lower()}', 'eventType':mapped, 'status':mapped, 'operationStatus':str(op['status'] or '').upper(),
                 'source':'RECORDED_TX', 'onchainConfirmed':False,
                 'ts':_nexus_history_epoch_seconds(op['updated_ts']), 'chain':chain,
                 'asset':'', 'side':mapped, 'txHash':tx,
@@ -53204,6 +53204,8 @@ def api_nexus_engine_history_sync():
     with DB_WRITE_LOCK:
         conn=_db()
         try:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             for raw in incoming:
                 if not isinstance(raw, dict):
                     continue
@@ -53215,10 +53217,37 @@ def api_nexus_engine_history_sync():
                 tx_candidate = str(raw.get("txHash") or raw.get("tx_hash") or "")
                 if not re.fullmatch(r"0x[0-9a-fA-F]{64}", tx_candidate):
                     continue
+                # Keep legacy keys for the same transaction only. Separate repeated
+                # fills and never replace worker data with a browser projection.
+                import hashlib
+                chain_key = str(raw.get("chain") or "").strip().upper()
+                digest = hashlib.sha256(json.dumps([event_key, chain_key, tx_candidate.lower()]).encode()).hexdigest()
+                derived = "CLIENT_TX:" + digest
+                for candidate in (event_key, derived):
+                    existing = conn.execute(
+                        "SELECT payload_json FROM nexus_engine_event_history WHERE wallet_address=? AND engine=? AND event_key=?",
+                        (_norm_addr(wa), engine, candidate)).fetchone()
+                    if existing is None:
+                        event_key = candidate
+                        break
+                    try:
+                        prior = json.loads(existing[0])
+                    except (ValueError, TypeError):
+                        continue
+                    if (isinstance(prior, dict) and prior.get("source") == "CLIENT_SESSION_STATE"
+                            and str(prior.get("txHash") or prior.get("tx_hash") or "").lower() == tx_candidate.lower()
+                            and str(prior.get("chain") or "").strip().upper() == chain_key):
+                        event_key = candidate
+                        break
+                else:
+                    continue
                 event_type=str(raw.get("eventType") or raw.get("event_type") or raw.get("status") or raw.get("action") or "EVENT").strip().upper()[:80]
                 event_ts = _nexus_history_epoch_seconds(
                     raw.get("ts") or raw.get("updatedTs") or raw.get("createdTs"), now_i)
                 payload=dict(raw)
+                payload["txHash"] = tx_candidate
+                for field in ("receiptStatus","metricsVerified","blockNumber","tradeExecutedRaw","gasUsedNative"):
+                    payload.pop(field, None)
                 payload["engine"]=engine
                 payload["eventKey"]=event_key
                 payload["eventType"]=event_type
