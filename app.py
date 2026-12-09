@@ -5137,9 +5137,14 @@ from flask import make_response, jsonify
 
 @app.errorhandler(Exception)
 def _all_errors(e):
-    # TEMP: debug output (remove later)
-    tb = traceback.format_exc()
-    return jsonify({"status": "error", "error": str(e), "trace": tb}), 500
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e, HTTPException):
+        response = e.get_response()
+        response.set_data(app.json.dumps({"status": "error", "error": e.name}))
+        response.mimetype = "application/json"
+        return response
+    app.logger.exception("Unhandled request error")
+    return jsonify({"status": "error", "error": "internal_server_error"}), 500
 
 @app.get("/api/ping")
 def ping():
