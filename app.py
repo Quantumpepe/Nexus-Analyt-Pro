@@ -7917,30 +7917,36 @@ _GRID_EXEC_DEPTH = threading.local()
 class _GridStateUnavailable(RuntimeError):
     pass
 
+class _GridExecutionBusy(RuntimeError):
+    pass
+
 @_grid_contextmanager
-def _grid_execution_guard():
+def _grid_execution_guard(wait=True):
     """Serialize execution and mutations across threads AND Gunicorn processes.
 
     Lock order: execution -> snapshot -> SQLite. Never hold the snapshot
     file lock while doing network work. Nested route aliases reuse the guard.
     """
-    global _GRID_LOCAL_BASE, _GRID_DISK_BASE
+    global _GRID_LOCAL_BASE, _GRID_DISK_BASE, GRID_SESSIONS, GRID_CONFIGS
     import copy
-    with _GRID_EXEC_LOCK:
+    if not _GRID_EXEC_LOCK.acquire(blocking=wait):
+        raise _GridExecutionBusy("grid_execution_busy")
+    try:
         if getattr(_GRID_EXEC_DEPTH, "active", False):
             yield
             return
-        with _process_lock(GRID_STATE_PATH + ".execution.lock", wait=True):
+        handle = _process_lock(GRID_STATE_PATH + ".execution.lock", wait=wait)
+        if handle is None:
+            raise _GridExecutionBusy("grid_execution_busy")
+        with handle:
             try:
                 with _process_lock(GRID_STATE_PATH + ".lock", wait=True):
                     disk = _grid_read_snapshot()
                 if not disk and any(_GRID_DISK_BASE.get(k) for k in ("GRID_SESSIONS", "GRID_CONFIGS")):
                     raise ValueError("grid_snapshot_missing")
                 disk = disk or {"GRID_SESSIONS": {}, "GRID_CONFIGS": {}}
-                GRID_SESSIONS.clear()
-                GRID_SESSIONS.update(copy.deepcopy(disk["GRID_SESSIONS"]))
-                GRID_CONFIGS.clear()
-                GRID_CONFIGS.update(copy.deepcopy(disk["GRID_CONFIGS"]))
+                GRID_SESSIONS = copy.deepcopy(disk["GRID_SESSIONS"])
+                GRID_CONFIGS = copy.deepcopy(disk["GRID_CONFIGS"])
                 _GRID_LOCAL_BASE = copy.deepcopy(disk)
                 _GRID_DISK_BASE = copy.deepcopy(disk)
             except Exception as exc:
@@ -7950,6 +7956,8 @@ def _grid_execution_guard():
                 yield
             finally:
                 _GRID_EXEC_DEPTH.active = False
+    finally:
+        _GRID_EXEC_LOCK.release()
 
 def _grid_serialized_route(view):
     @_grid_wraps(view)
@@ -36196,19 +36204,23 @@ def _restore_persisted_grid_autoruns() -> None:
         if nowf - float(_GRID_AUTORUN_RESTORE_LAST_TS or 0.0) < _GRID_AUTORUN_RESTORE_INTERVAL_SEC:
             return
         _GRID_AUTORUN_RESTORE_LAST_TS = nowf
-    with _grid_execution_guard():
-        for item_id, sess in list((GRID_SESSIONS or {}).items()):
-            if not isinstance(sess, dict):
-                continue
-            running = sess.get("running") is True and not bool(sess.get("stopped", False))
-            autorun = sess.get("autorun") is True
-            if not running or not autorun:
-                continue
-            try:
-                interval = max(2.0, float(sess.get("autorun_interval") or 10.0))
-            except Exception:
-                interval = 10.0
-            _ensure_grid_autorun(str(item_id), interval)
+    try:
+        with _grid_execution_guard(wait=False):
+            for item_id, sess in list((GRID_SESSIONS or {}).items()):
+                if not isinstance(sess, dict):
+                    continue
+                running = sess.get("running") is True and not bool(sess.get("stopped", False))
+                autorun = sess.get("autorun") is True
+                if not running or not autorun:
+                    continue
+                try:
+                    interval = max(2.0, float(sess.get("autorun_interval") or 10.0))
+                except Exception:
+                    interval = 10.0
+                _ensure_grid_autorun(str(item_id), interval)
+    except _GridExecutionBusy:
+        # This hook also runs on ordinary HTTP requests; never wait for Grid RPC.
+        return
 
 
 def _grid_autorun_worker_key(item_id: str, session: dict) -> str:
