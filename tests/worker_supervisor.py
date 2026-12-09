@@ -42,12 +42,15 @@ class SupervisorTests(unittest.TestCase):
 
     def test_hook_starts_and_stops_thread(self):
         started = threading.Event()
-        app = SimpleNamespace(_ensure_nkr_live_worker_started=Mock(side_effect=started.set))
+        grid_started = threading.Event()
+        app = SimpleNamespace(_ensure_nkr_live_worker_started=Mock(side_effect=started.set),
+                              _restore_persisted_grid_autoruns=Mock(side_effect=grid_started.set))
         worker = SimpleNamespace(log=Mock())
         with patch.object(config, '_autonomous_enabled', return_value=True), patch.object(config.importlib, 'import_module', return_value=app) as importer:
             try:
                 config.post_worker_init(worker)
                 self.assertTrue(started.wait(2))
+                self.assertTrue(grid_started.wait(2))
                 original = worker._nexus_worker_supervisor
                 config.post_worker_init(worker)
                 self.assertIs(original, worker._nexus_worker_supervisor)
@@ -56,6 +59,19 @@ class SupervisorTests(unittest.TestCase):
                 config.worker_exit(None, worker)
                 worker._nexus_worker_supervisor.join(2)
             self.assertFalse(original.is_alive())
+
+    def test_grid_restores_even_if_nkr_start_fails(self):
+        grid_started = threading.Event()
+        app = SimpleNamespace(_ensure_nkr_live_worker_started=Mock(side_effect=RuntimeError("failed")),
+                              _restore_persisted_grid_autoruns=Mock(side_effect=grid_started.set))
+        worker = SimpleNamespace(log=Mock())
+        with patch.object(config, '_autonomous_enabled', return_value=True), patch.object(config.importlib, 'import_module', return_value=app):
+            try:
+                config.post_worker_init(worker)
+                self.assertTrue(grid_started.wait(2))
+            finally:
+                config.worker_exit(None, worker)
+                worker._nexus_worker_supervisor.join(2)
 
     def test_retry_after_failure(self):
         stop = threading.Event()
