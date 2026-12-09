@@ -1,0 +1,26 @@
+name: Backend offline regression
+on:
+  push:
+    branches: ['fix/nexus-verified-wallet-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [grid_process_lock, grid_stop_all, grid_worker_snapshot, history_basis, history_sqlite, history_worker, lifecycle_recovery, recovery_concurrency, test_owner_auth, test_session_isolation, worker_supervisor]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Syntax check
+        run: python -m py_compile app.py gunicorn.conf.py
+      - name: Isolated regression
+        run: python tests/${{ matrix.test }}.py
