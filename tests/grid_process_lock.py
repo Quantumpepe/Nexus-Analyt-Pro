@@ -7,7 +7,7 @@ with tempfile.TemporaryDirectory() as d:
     GRID_STATE_PATH=os.path.join(d,"grid.json")
     path=Path(GRID_STATE_PATH)
     lock=os.path.join(d,"worker.lock")
-    child="import os,sys,json\n"+code+"\n"
+    child="import os,sys,json,threading\n"+code+"\n"
     def run(body):
         return subprocess.run([sys.executable,"-c",child+body,lock,GRID_STATE_PATH],capture_output=True,text=True,check=True).stdout.strip()
     with _process_lock(lock):
