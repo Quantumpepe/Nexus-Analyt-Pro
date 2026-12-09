@@ -14166,6 +14166,7 @@ GRID_AUTORUN: Dict[str, Dict[str, Any]] = {}  # item_id -> autorun worker state
 # A short SQLite lease guarantees that only one process owns a Grid ticker per item.
 _GRID_AUTORUN_OWNER_TOKEN = f"{os.getpid()}:{uuid.uuid4().hex}"
 _GRID_AUTORUN_RESTORE_LOCK = threading.RLock()
+_GRID_AUTORUN_START_LOCK = threading.RLock()
 _GRID_AUTORUN_RESTORE_LAST_TS = 0.0
 _GRID_AUTORUN_RESTORE_INTERVAL_SEC = 1.0
 
@@ -26856,12 +26857,14 @@ def api_grid_autorun():
     except Exception:
         interval = 10.0
 
-    cur = GRID_AUTORUN.pop(item_id, None)
-    if cur and cur.get("stop"):
-        try:
+    worker_key = _grid_autorun_worker_key(item_id, session)
+    if not worker_key:
+        return err("grid_worker_identity_unknown", 409)
+    with _GRID_AUTORUN_START_LOCK:
+        cur = GRID_AUTORUN.get(worker_key)
+        if cur and cur.get("stop") and (not enable or cur.get("interval") != interval):
+            # Keep the entry until the old thread really exits.
             cur["stop"].set()
-        except Exception:
-            pass
 
     try:
         session["autorun"] = bool(enable)
@@ -36119,27 +36122,75 @@ def _restore_persisted_grid_autoruns() -> None:
         _ensure_grid_autorun(str(item_id), interval)
 
 
+def _grid_autorun_worker_key(item_id: str, session: dict) -> str:
+    """Normalize native legacy aliases; reject contradictory/unknown chains."""
+    if not isinstance(session, dict):
+        return ""
+    raw = str(item_id or "").strip().upper()
+    if not raw:
+        return ""
+    explicit = raw.split(":", 1)[0] if ":" in raw else ""
+    item_chain = _normalize_chain_key(explicit or _grid_chain_key(raw))
+    stored_chain = _normalize_chain_key(session.get("chain") or "")
+    if item_chain and stored_chain and item_chain != stored_chain:
+        return ""
+    chain = item_chain or stored_chain
+    if chain not in _CHAIN_ID_BY_KEY:
+        return ""
+    symbol = raw.split(":", 1)[-1].strip()
+    return f"{chain}:{symbol}" if symbol else ""
+
+
+def _grid_autorun_guard_path(worker_key: str) -> str:
+    import hashlib
+    return GRID_STATE_PATH + ".worker-" + hashlib.sha256(worker_key.encode("utf-8")).hexdigest() + ".lock"
+
+
+def _grid_autorun_run_locked(item_id, worker_key, stop_evt, interval, guard):
+    """Hold the OS lock until the old loop has completely returned."""
+    try:
+        with guard:
+            _autorun_loop(item_id, stop_evt, interval)
+    finally:
+        with _GRID_AUTORUN_START_LOCK:
+            cur = GRID_AUTORUN.get(worker_key)
+            if cur and cur.get("thread") is threading.current_thread():
+                GRID_AUTORUN.pop(worker_key, None)
+
+
 def _ensure_grid_autorun(item_id: str, interval: float = 10.0) -> None:
-    """Start exactly one live Grid ticker across all Gunicorn processes."""
+    """Start at most one ticker per canonical asset on the shared disk."""
     item_id = str(item_id or "").strip()
-    if not item_id:
+    worker_key = _grid_autorun_worker_key(item_id, GRID_SESSIONS.get(item_id))
+    if not worker_key:
         return
     interval = max(2.0, float(interval or 10.0))
-    current = GRID_AUTORUN.get(item_id)
-    if current and current.get("thread") and current["thread"].is_alive():
-        _grid_autorun_lease_acquire(item_id, interval)
-        return
-    if not _grid_autorun_lease_acquire(item_id, interval):
-        return
-    stop_evt = threading.Event()
-    th = threading.Thread(
-        target=_autorun_loop,
-        args=(item_id, stop_evt, interval),
-        daemon=True,
-        name=f"grid-live-worker-{item_id}-{int(time.time())}",
-    )
-    GRID_AUTORUN[item_id] = {"stop": stop_evt, "thread": th, "interval": interval}
-    th.start()
+    with _GRID_AUTORUN_START_LOCK:
+        current = GRID_AUTORUN.get(worker_key)
+        if current and current.get("thread") and current["thread"].is_alive():
+            return
+        guard = _process_lock(_grid_autorun_guard_path(worker_key))
+        if guard is None:
+            return
+        try:
+            # The SQLite lease remains for compatibility, not as the sole lock.
+            if not _grid_autorun_lease_acquire(item_id, interval):
+                guard.close()
+                return
+            stop_evt = threading.Event()
+            th = threading.Thread(
+                target=_grid_autorun_run_locked,
+                args=(item_id, worker_key, stop_evt, interval, guard),
+                daemon=True,
+                name=f"grid-live-worker-{item_id}-{int(time.time())}",
+            )
+            GRID_AUTORUN[worker_key] = {"stop": stop_evt, "thread": th, "interval": interval}
+            th.start()
+        except BaseException:
+            GRID_AUTORUN.pop(worker_key, None)
+            _grid_autorun_lease_release(item_id)
+            guard.close()
+            raise
     # ENGINE-459: publish worker liveness immediately; the first market tick may
     # still be doing network/RPC work, but System Info must not look dead meanwhile.
     try:
@@ -36274,7 +36325,7 @@ def _autorun_loop(item_id: str, stop_evt: threading.Event, interval: float):
                 break
             try:
                 session = GRID_SESSIONS.get(item_id)
-                if session and bool(session.get("running", True)) and not bool(session.get("stopped", False)):
+                if session and bool(session.get("running", True)) and not bool(session.get("stopped", False)) and bool(session.get("autorun", True)):
                     # ENGINE-461: SQLite is the authoritative order source. Refresh it
                     # before every autorun decision so target/max-loss changes and the
                     # persisted OPEN state cannot be missed by a stale RAM session.
@@ -36313,6 +36364,8 @@ def _autorun_loop(item_id: str, stop_evt: threading.Event, interval: float):
                                         SNAPSHOTS[it] = snap_data
                         except Exception:
                             p = None
+                    if stop_evt.is_set():
+                        break
                     updated = _sim_tick(session, new_price=p)
                     _grid_sessions_set(item_id, _trim_grid_session(updated))
                     try:
@@ -36384,9 +36437,6 @@ def _autorun_loop(item_id: str, stop_evt: threading.Event, interval: float):
             stop_evt.wait(interval)
     finally:
         _grid_autorun_lease_release(item_id)
-        cur = GRID_AUTORUN.get(item_id)
-        if cur and cur.get("thread") is threading.current_thread():
-            GRID_AUTORUN.pop(item_id, None)
 
 # --- (dedup) removed duplicate route definitions (kept first set) ---
 
