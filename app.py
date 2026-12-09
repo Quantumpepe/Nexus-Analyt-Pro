@@ -362,6 +362,12 @@ def _live_engine_tables_init():
                 )
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_live_vault_wallet_engine_status ON nexus_live_core_vault_sessions(wallet_address, engine, status, updated_ts DESC)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS nexus_live_stop_intents (
+                wallet_address TEXT NOT NULL, engine TEXT NOT NULL, chain_id INTEGER NOT NULL,
+                vault_address TEXT NOT NULL, onchain_session_id TEXT NOT NULL,
+                requested_ts INTEGER NOT NULL,
+                PRIMARY KEY(wallet_address, engine, chain_id, vault_address, onchain_session_id)
+            )""")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS nexus_live_engine_runtime_health (
                     engine TEXT PRIMARY KEY,
@@ -444,6 +450,28 @@ def _nkr_session_identity(wallet: str = "", chain_id: int = 0, vault: str = "", 
     }
 
 
+def _live_stop_intent_exists(conn, identity, engine=None):
+    if not identity.get("controllable"):
+        return False
+    args = (identity["walletAddress"].lower(), identity["chainId"],
+            identity["vaultAddress"].lower(), identity["onchainSessionId"])
+    sql = ("SELECT 1 FROM nexus_live_stop_intents WHERE wallet_address=? AND chain_id=? "
+           "AND vault_address=? AND onchain_session_id=?")
+    if engine is not None:
+        sql += " AND engine=?"
+        args += (str(engine).upper(),)
+    return conn.execute(sql + " LIMIT 1", args).fetchone() is not None
+
+
+def _live_has_stop_intent(wallet, row, engine=None):
+    identity = _nkr_session_identity(wallet=wallet, live_row=row)
+    conn = _db()
+    try:
+        return _live_stop_intent_exists(conn, identity, engine)
+    finally:
+        conn.close()
+
+
 def _live_ops_init():
     _live_engine_tables_init()
 
@@ -519,6 +547,8 @@ def _live_op_reserve(
             conn.execute(
                 "UPDATE nexus_live_operations SET status='ABORTED', updated_ts=?, error_text='expired_without_completion' "
                 "WHERE status IN ('RESERVED','SUBMITTING') AND expires_ts<=? "
+                "AND (op_type NOT IN ('START_CLOSING','FINALIZE') OR (status='RESERVED' "
+                "AND COALESCE(privy_idempotency_key,'')='' AND COALESCE(request_body_hash,'')='')) "
                 "AND (tx_hash IS NULL OR tx_hash='' OR tx_hash='0x')",
                 (nowi, nowi),
             )
@@ -528,6 +558,8 @@ def _live_op_reserve(
                 "WHERE status='CONFIRMING' AND expires_ts<=? AND tx_hash IS NOT NULL AND length(tx_hash)>=10",
                 (nowi, nowi + 300, nowi),
             )
+            if biz[0] == "ENTRY" and _live_stop_intent_exists(conn, identity):
+                return None
             # ENGINE-574: an unresolved protected trade blocks new cycles and closing
             # operations for the same session, even if a stale slot/position read
             # proposes a different business key. SQLite's write transaction serializes
@@ -535,9 +567,10 @@ def _live_op_reserve(
             if biz[0] in {"ENTRY", "EXIT", "START_CLOSING", "FINALIZE"}:
                 pending_trade = conn.execute(
                     "SELECT 1 FROM nexus_live_operations WHERE wallet_address=? AND chain_id=? "
-                    "AND vault_address=? AND onchain_session_id=? AND op_type IN ('ENTRY','EXIT') "
+                    "AND vault_address=? AND onchain_session_id=? "
                     "AND status IN ('SUBMITTING','CONFIRMING','RECOVERING') "
-                    "AND privy_idempotency_key LIKE 'nt574-%' LIMIT 1", biz[1:5],
+                    "AND (op_type IN ('START_CLOSING','FINALIZE') OR "
+                    "(op_type IN ('ENTRY','EXIT') AND privy_idempotency_key LIKE 'nt574-%')) LIMIT 1", biz[1:5],
                 ).fetchone()
                 if pending_trade:
                     return None
@@ -562,6 +595,10 @@ def _live_op_reserve(
                 # exactly-once protection for SUCCEEDED/in-flight operations.
                 if st in {"FAILED", "ABORTED"}:
                     retry_op_id = str(existing["operation_id"] or "").strip()
+                    if biz[0] in {"START_CLOSING", "FINALIZE"} and (existing["privy_idempotency_key"] or existing["tx_hash"]) and not str(existing["error_text"] or "").startswith("lifecycle_receipt_reverted:"):
+                        conn.execute("UPDATE nexus_live_operations SET status='RECOVERING', updated_ts=?, completed_ts=NULL WHERE operation_id=?", (nowi, retry_op_id))
+                        conn.commit()
+                        return None
                     retry_attempt = max(1, int(existing["attempt"] or 1)) + 1
                     conn.execute(
                         "UPDATE nexus_live_operations SET status='RESERVED', attempt=?, "
@@ -658,6 +695,22 @@ def _live_op_update(operation_id: str, status: str, **fields) -> bool:
             if fields.get("expected_attempt") is not None:
                 where += " AND attempt=?"
                 vals.append(int(fields["expected_attempt"]))
+            if fields.get("expected_status") is not None:
+                where += " AND status=?"
+                vals.append(str(fields["expected_status"]).upper())
+            if fields.get("lifecycle_claim"):
+                where += " AND op_type IN ('START_CLOSING','FINALIZE') AND expires_ts>? "
+                vals.append(nowi)
+                where += (
+                    "AND NOT EXISTS (SELECT 1 FROM nexus_live_operations AS other "
+                    "WHERE other.operation_id<>nexus_live_operations.operation_id "
+                    "AND other.wallet_address=nexus_live_operations.wallet_address "
+                    "AND other.chain_id=nexus_live_operations.chain_id "
+                    "AND other.vault_address=nexus_live_operations.vault_address "
+                    "AND other.onchain_session_id=nexus_live_operations.onchain_session_id "
+                    "AND other.op_type IN ('ENTRY','EXIT','START_CLOSING','FINALIZE') "
+                    "AND other.status IN ('SUBMITTING','CONFIRMING','RECOVERING'))"
+                )
             cur = conn.execute(
                 f"UPDATE nexus_live_operations SET {', '.join(sets)} WHERE {where}",
                 tuple(vals),
@@ -809,7 +862,13 @@ def _live_session_register(wallet, engine, wallet_id, vault, session_id, tx_hash
                     privy_wallet_id=excluded.privy_wallet_id,
                     tx_hash=CASE WHEN excluded.tx_hash IS NOT NULL AND trim(excluded.tx_hash)<>''
                                  THEN excluded.tx_hash ELSE nexus_live_core_vault_sessions.tx_hash END,
-                    budget_units=excluded.budget_units, status=excluded.status, updated_ts=excluded.updated_ts,
+                    budget_units=excluded.budget_units, status=CASE WHEN EXISTS (
+                        SELECT 1 FROM nexus_live_stop_intents AS stop
+                        WHERE stop.wallet_address=lower(excluded.wallet_address)
+                        AND stop.engine=excluded.engine AND stop.chain_id=excluded.chain_id
+                        AND stop.vault_address=lower(excluded.vault_address)
+                        AND stop.onchain_session_id=excluded.onchain_session_id
+                    ) THEN 'CLOSING' ELSE excluded.status END, updated_ts=excluded.updated_ts,
                     finalized_tx_hash=NULL, last_error=NULL
             """, (_norm_addr(wallet), str(engine).upper(), int(chain_id), _norm_addr(vault), str(wallet_id), str(session_id), str(tx_hash or ""), str(int(budget_units or 0)), status_u, nowi, nowi))
             conn.commit()
@@ -1114,22 +1173,24 @@ def _finalize_one_live_session(wallet: str, engine: str, row: dict, *, allow_ear
             ref = _live_op_privy_key(close_op_id, body_hash, attempt=close_attempt)
             _live_engine_mark(eng, status="closing", decision="STOPPING", reason="User stop: closing mode entered", pending_tx="submitting")
             try:
-                _live_op_update(close_op_id, "SUBMITTING", request_body_hash=body_hash, privy_idempotency_key=ref,
-                                expires_ts=int(time.time()) + 300)
+                if not _live_op_update(close_op_id, "RECOVERING", request_body_hash=body_hash, privy_idempotency_key=ref,
+                                       expires_ts=int(time.time()) + 300, expected_attempt=close_attempt, expected_status="RESERVED", lifecycle_claim=True):
+                    raise RuntimeError("start_closing_reservation_lost")
                 sent = _privy_send_delegated_transaction(wallet_id, {
                     "from": _norm_addr(wallet), "to": vault,
                     "data": close_data, "value": "0x0"
                 }, ref, chain_id=chain_id)
                 close_tx = str(sent.get("hash") or sent.get("txHash") or "")
-                _live_op_update(close_op_id, "CONFIRMING", tx_hash=close_tx, expires_ts=int(time.time()) + 180)
-                _privy_wait_receipt(close_tx, timeout_sec=45, chain_id=chain_id)
-                _live_op_update(close_op_id, "SUCCEEDED", tx_hash=close_tx)
+                _live_op_update(close_op_id, "RECOVERING", tx_hash=close_tx, expires_ts=int(time.time()) + 180,
+                                expected_attempt=close_attempt, expected_status="RECOVERING")
+                receipt = _privy_wait_receipt(close_tx, timeout_sec=45, chain_id=chain_id)
+                if not _lifecycle_receipt_matches(receipt, close_tx, 1):
+                    raise RuntimeError("start_closing_receipt_unverified")
+                _live_op_update(close_op_id, "SUCCEEDED", tx_hash=close_tx,
+                                expected_attempt=close_attempt, expected_status="RECOVERING")
                 status_id = 3
-            except Exception as close_exc:
-                try:
-                    _live_op_update(close_op_id, "FAILED", tx_hash=close_tx, error_text=str(close_exc)[:900])
-                except Exception:
-                    pass
+            except Exception:
+                # Uncertain broadcasts stay RECOVERING, even without a hash.
                 raise
 
     exit_result = {"executed": False, "txHash": "", "amountIn": 0, "amountOut": 0}
@@ -1193,22 +1254,24 @@ def _finalize_one_live_session(wallet: str, engine: str, row: dict, *, allow_ear
             finalize_attempt = max(1, int(fin_op.get("attempt") or 1))
             ref = _live_op_privy_key(finalize_op_id, body_hash, attempt=finalize_attempt)
             try:
-                _live_op_update(finalize_op_id, "SUBMITTING", request_body_hash=body_hash, privy_idempotency_key=ref,
-                                expires_ts=int(time.time()) + 300)
+                if not _live_op_update(finalize_op_id, "RECOVERING", request_body_hash=body_hash, privy_idempotency_key=ref,
+                                       expires_ts=int(time.time()) + 300, expected_attempt=finalize_attempt, expected_status="RESERVED", lifecycle_claim=True):
+                    raise RuntimeError("finalize_reservation_lost")
                 sent = _privy_send_delegated_transaction(wallet_id, {
                     "from": _norm_addr(wallet), "to": vault,
                     "data": fin_data, "value": "0x0"
                 }, ref, chain_id=chain_id)
                 finalize_tx = str(sent.get("hash") or sent.get("txHash") or "")
                 _live_engine_mark(eng, status="closing", decision="FINALIZING", reason="All assets sold; finalizing session", pending_tx=finalize_tx or "submitted")
-                _live_op_update(finalize_op_id, "CONFIRMING", tx_hash=finalize_tx, expires_ts=int(time.time()) + 180)
-                _privy_wait_receipt(finalize_tx, timeout_sec=90, chain_id=chain_id)
-                _live_op_update(finalize_op_id, "SUCCEEDED", tx_hash=finalize_tx)
-            except Exception as fin_exc:
-                try:
-                    _live_op_update(finalize_op_id, "FAILED", tx_hash=finalize_tx, error_text=str(fin_exc)[:900])
-                except Exception:
-                    pass
+                _live_op_update(finalize_op_id, "RECOVERING", tx_hash=finalize_tx, expires_ts=int(time.time()) + 180,
+                                expected_attempt=finalize_attempt, expected_status="RECOVERING")
+                receipt = _privy_wait_receipt(finalize_tx, timeout_sec=90, chain_id=chain_id)
+                if not _lifecycle_receipt_matches(receipt, finalize_tx, 1):
+                    raise RuntimeError("finalize_receipt_unverified")
+                _live_op_update(finalize_op_id, "SUCCEEDED", tx_hash=finalize_tx,
+                                expected_attempt=finalize_attempt, expected_status="RECOVERING")
+            except Exception:
+                # Preserve request identity until receipt verification.
                 raise
 
     after = _eth_call(chain_id, vault, _core_selector("sessionOf(uint256)") + _uint_to_32(sid))
@@ -1306,7 +1369,7 @@ def _live_stop_worker(wallet: str, engine: str, rows: list[dict]):
                 conn = _db()
                 try:
                     with DB_WRITE_LOCK:
-                        conn.execute("UPDATE nexus_live_core_vault_sessions SET status='ERROR', updated_ts=?, last_error=? WHERE id=?", (int(time.time()), msg, row.get("id")))
+                        conn.execute("UPDATE nexus_live_core_vault_sessions SET status='CLOSING', updated_ts=?, last_error=? WHERE id=? AND status<>'FINALIZED'", (int(time.time()), msg, row.get("id")))
                         conn.commit()
                 finally:
                     conn.close()
@@ -1389,23 +1452,39 @@ def _live_finalize_engine_sessions(wallet, engine, target_session_id=None, targe
                 _nkr_set_exact_local_session_state(wallet, int(row.get("chain_id") or 0), str(row.get("onchain_session_id") or ""), "STOPPING", "Stop & Exit requested: open positions will be sold before finalization")
         elif not target_sid:
             _nkr_set_local_stop_state(wallet, "STOPPING", "Stop & Exit requested: open positions will be sold before finalization")
-    # ENGINE-437: Stop/finalize is independent of ENTRY locks.
-    for _stop_row in (rows or []):
-        try: _live_clear_entry_blockers_for_session(wallet, _stop_row, reason="stop_requested_entry_blocker_cleared")
-        except Exception: pass
-
-    # Keep every paused/open session visible and mark the live registry as closing
-    # before the asynchronous worker starts. This prevents the UI from falling
-    # back to PAUSED or hiding the session while an exit is pending.
+    # Persist the explicit intent before starting any asynchronous exit work.
     if rows:
         conn = _db()
         try:
             with DB_WRITE_LOCK:
-                ids = [int(x.get("id")) for x in rows if x.get("id") is not None]
-                for row_id in ids:
+                conn.execute("BEGIN IMMEDIATE")
+                for row in rows:
+                    ident = _nkr_session_identity(wallet=wallet, live_row=row)
+                    eng = str(engine).upper()
+                    if not ident.get("controllable"):
+                        raise RuntimeError("stop_identity_not_controllable")
+                    args = (ident["walletAddress"].lower(), eng, ident["chainId"],
+                            ident["vaultAddress"].lower(), ident["onchainSessionId"])
+                    cur = conn.execute(
+                        "UPDATE nexus_live_core_vault_sessions SET status='CLOSING', updated_ts=? "
+                        "WHERE lower(wallet_address)=? AND engine=? AND chain_id=? "
+                        "AND lower(vault_address)=? AND onchain_session_id=? AND status<>'FINALIZED'",
+                        (int(time.time()),) + args,
+                    )
+                    if cur.rowcount != 1:
+                        raise RuntimeError("stop_registry_identity_mismatch")
                     conn.execute(
-                        "UPDATE nexus_live_core_vault_sessions SET status='CLOSING', updated_ts=?, last_error=NULL WHERE id=?",
-                        (int(time.time()), row_id),
+                        "INSERT OR IGNORE INTO nexus_live_stop_intents VALUES (?,?,?,?,?,?)",
+                        args + (int(time.time()),),
+                    )
+                    # Never clear or abort an operation that might have been sent.
+                    conn.execute(
+                        "UPDATE nexus_live_operations SET status='ABORTED', updated_ts=?, completed_ts=?, "
+                        "error_text='explicit_stop_before_submission' WHERE wallet_address=? AND chain_id=? "
+                        "AND vault_address=? AND onchain_session_id=? AND op_type='ENTRY' AND status='RESERVED' "
+                        "AND COALESCE(tx_hash,'')='' AND COALESCE(privy_idempotency_key,'')='' "
+                        "AND COALESCE(request_body_hash,'')=''",
+                        (int(time.time()), int(time.time()), args[0], args[2], args[3], args[4]),
                     )
                 conn.commit()
         finally:
@@ -2170,7 +2249,7 @@ def api_nexus_live_reservation_recover():
     ENGINE-365: GRID is intentionally excluded. Grid sells only on target price /
     max-loss and has no CoreVault session lifecycle in System Info.
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     body = request.get_json(silent=True) or {}
@@ -2199,18 +2278,12 @@ def api_nexus_live_reservation_recover():
     nowi = int(time.time())
     for s in sessions:
         status_id=int(s.get("statusId") or 0)
-        open_assets=int(s.get("openAssetCount") or 0)
+        raw_count = str(s.get("openAssetCount","")).strip()
+        open_assets = int(raw_count) if raw_count.isdecimal() else -1
         ends_at=int(s.get("endsAt") or 0)
-        # ENGINE-435: CLOSING is always recoverable (finalize releases capital).
-        ghost_flat = False
-        if status_id == 3:
-            if open_assets > 0:
-                ghost_flat = True
-            open_assets = 0
-            s["openAssetCount"] = 0
-            s["ghostOpenCountCleared"] = True
+        # Match the worker's sessionOf check. A closing state is not proof of an empty position.
         expired_empty = bool(status_id in (1, 2) and open_assets == 0 and ends_at > 0 and ends_at <= nowi)
-        closing_empty = bool(status_id == 3)  # always after force-flat above
+        closing_empty = status_id == 3 and open_assets == 0
         s["statusLabel"]=status_labels.get(status_id,f"UNKNOWN_{status_id}")
         s["rawStatusId"]=status_id
         s["engine"]=engine
@@ -2220,8 +2293,8 @@ def api_nexus_live_reservation_recover():
             wallet=wa, chain_id=chain_id, vault=vault_addr, onchain_session_id=str(s.get("sessionId") or ""),
         )
         s["recoverable"]=bool(closing_empty or expired_empty)
-        if closing_empty and ghost_flat:
-            s["recoveryReason"]="CLOSING_GHOST_OPEN_COUNT"
+        if open_assets < 0:
+            s["recoveryReason"]="POSITION_COUNT_UNKNOWN"
         elif closing_empty:
             s["recoveryReason"]="CLOSING_EMPTY"
         elif expired_empty:
@@ -2233,8 +2306,8 @@ def api_nexus_live_reservation_recover():
         else:
             s["recoveryReason"]="NOT_REQUIRED"
     candidates=[s for s in sessions if s.get("recoverable")]
-    blocked=[s for s in sessions if int(s.get("statusId") or 0) in (1,2,3) and int(s.get("openAssetCount") or 0)>0]
-    preview=request.method=="GET" or not bool(body.get("execute"))
+    blocked=[s for s in sessions if int(s.get("statusId") or 0) in (1,2,3) and s.get("recoveryReason") in ("POSITION_COUNT_UNKNOWN","OPEN_POSITION_BLOCKS_FINALIZE")]
+    preview=request.method=="GET" or body.get("execute") is not True
     if preview:
         return jsonify({
             "status":"ok","mode":"preview","wallet":_norm_addr(wa),
@@ -2262,19 +2335,52 @@ def api_nexus_live_reservation_recover():
         conflicting=[x for x in active_local if _local_core_sid(x) not in (0,target_id)]
         if conflicting:
             return jsonify({"status":"blocked","error":"different_active_local_nkr_session_exists","count":len(conflicting)}),409
-        try:
-            _nkr_set_local_stop_state(wa,"STOPPING",f"Owner requested recovery/finalize for CoreVault session #{target_id}")
-        except Exception:
-            pass
     wallet_id=_privy_wallet_id_for_user(wa)
     if not wallet_id: return jsonify({"status":"blocked","error":"privy_wallet_id_required"}),409
-    _recovery_jobs_init(); jid=f"recovery-{engine.lower()}-{target_id}-{uuid.uuid4().hex[:12]}"; nowi=now_ts()
-    conn=_db()
+    import hashlib
+    scope = f"{int(chain_id)}:{str(vault_addr).lower()}:{target_id}"
     try:
-        with DB_WRITE_LOCK:
-            conn.execute("INSERT INTO nexus_core_vault_recovery_jobs(job_id,wallet_address,engine,chain_id,vault_address,session_id,raw_status_id,status_label,job_status,step,step_label,receipt_status,created_ts,updated_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(jid,_norm_addr(wa),engine,chain_id,vault_addr,target_id,int(target.get("statusId") or 0),str(target.get("statusLabel") or ""),"QUEUED",0,"QUEUED","not_submitted",nowi,nowi)); conn.commit()
-    finally: conn.close()
-    threading.Thread(target=_run_recovery_job,args=(jid,_norm_addr(wa),engine,chain_id,vault_addr,target,wallet_id),daemon=True,name=f"vault-recovery-{target_id}").start()
+        guard = _process_lock(DB_PATH+".recover-"+hashlib.sha256(scope.encode()).hexdigest()+".lock")
+    except OSError:
+        return err("recovery_coordination_unavailable",503)
+    if guard is None:
+        return err("recovery_already_running",409)
+    started = False
+    try:
+        _recovery_jobs_init()
+        jid=f"recovery-{engine.lower()}-{target_id}-{uuid.uuid4().hex[:12]}"
+        nowi=now_ts()
+        conn=_db()
+        try:
+            with DB_WRITE_LOCK:
+                previous=conn.execute("""SELECT job_id,job_status,receipt_status FROM nexus_core_vault_recovery_jobs
+                    WHERE wallet_address=? AND chain_id=? AND lower(vault_address)=? AND session_id=?
+                    ORDER BY created_ts DESC,rowid DESC LIMIT 1""",
+                    (_norm_addr(wa),chain_id,str(vault_addr).lower(),target_id)).fetchone()
+                if previous and previous[1] in ("PENDING","RUNNING","QUEUED") and previous[2] != "not_submitted":
+                    return jsonify({"status":"blocked","error":"recovery_requires_receipt_review","jobId":previous[0]}),409
+                if previous and previous[1] in ("QUEUED","RUNNING") and previous[2] == "not_submitted":
+                    conn.execute("UPDATE nexus_core_vault_recovery_jobs SET job_status='FAILED',step_label='INTERRUPTED_BEFORE_SUBMIT',updated_ts=? WHERE job_id=?",(nowi,previous[0]))
+                conn.execute("INSERT INTO nexus_core_vault_recovery_jobs(job_id,wallet_address,engine,chain_id,vault_address,session_id,raw_status_id,status_label,job_status,step,step_label,receipt_status,created_ts,updated_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(jid,_norm_addr(wa),engine,chain_id,vault_addr,target_id,int(target.get("statusId") or 0),str(target.get("statusLabel") or ""),"QUEUED",0,"QUEUED","not_submitted",nowi,nowi)); conn.commit()
+        finally:
+            conn.close()
+        def run_locked():
+            with guard:
+                if engine == "NKR":
+                    try:
+                        _nkr_set_local_stop_state(wa,"STOPPING",f"Owner requested recovery/finalize for CoreVault session #{target_id}")
+                    except Exception:
+                        pass
+                _run_recovery_job(jid,_norm_addr(wa),engine,chain_id,vault_addr,target,wallet_id)
+        try:
+            threading.Thread(target=run_locked,daemon=True,name=f"vault-recovery-{target_id}").start()
+            started = True
+        except Exception:
+            _recovery_job_write(jid,job_status="FAILED",step_label="THREAD_START_FAILED",receipt_status="not_submitted")
+            return err("recovery_start_failed",503)
+    finally:
+        if not started:
+            guard.close()
     return jsonify({"status":"accepted","mode":"execute","jobId":jid,"sessionId":target_id,"job":_recovery_job_get(jid,wa),"ts":now_ts()}),202
 
 
@@ -7818,28 +7924,186 @@ GRID_MAX_HISTORY = int(os.getenv('NEXUS_GRID_MAX_HISTORY', '500'))
 _GRID_PERSIST_LOCK = threading.Lock()
 _GRID_EXEC_LOCK = threading.RLock()  # serialize tick/start/stop mutations so tick/order state stays monotonic
 
-def _grid_state_load() -> dict:
-    if not os.path.exists(GRID_STATE_PATH):
-        return {}
+def _process_lock(path, wait=False):
+    """Keep the descriptor open for the whole operation. The OS releases it on exit."""
+    import errno
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    handle = open(path, "a+b")
     try:
-        with open(GRID_STATE_PATH, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(handle.fileno()).st_size == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        return handle
+    except OSError as exc:
+        handle.close()
+        if not wait and exc.errno in (errno.EACCES, errno.EAGAIN):
+            return None
+        raise
+    except BaseException:
+        handle.close()
+        raise
+
+
+_GRID_LOCAL_BASE = {}
+_GRID_DISK_BASE = {}
+
+
+def _grid_read_snapshot():
+    try:
+        with open(GRID_STATE_PATH, "r", encoding="utf-8") as src:
+            data = json.load(src)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), dict) for k in ("GRID_SESSIONS","GRID_CONFIGS")):
+        raise ValueError("invalid_grid_snapshot")
+    return data
+
+
+from contextlib import contextmanager as _grid_contextmanager
+from functools import wraps as _grid_wraps
+
+_GRID_EXEC_DEPTH = threading.local()
+
+class _GridStateUnavailable(RuntimeError):
+    pass
+
+class _GridExecutionBusy(RuntimeError):
+    pass
+
+@_grid_contextmanager
+def _grid_execution_guard(wait=True):
+    """Serialize execution and mutations across threads AND Gunicorn processes.
+
+    Lock order: execution -> snapshot -> SQLite. Never hold the snapshot
+    file lock while doing network work. Nested route aliases reuse the guard.
+    """
+    global _GRID_LOCAL_BASE, _GRID_DISK_BASE, GRID_SESSIONS, GRID_CONFIGS
+    import copy
+    if not _GRID_EXEC_LOCK.acquire(blocking=wait):
+        raise _GridExecutionBusy("grid_execution_busy")
+    try:
+        if getattr(_GRID_EXEC_DEPTH, "active", False):
+            yield
+            return
+        handle = _process_lock(GRID_STATE_PATH + ".execution.lock", wait=wait)
+        if handle is None:
+            raise _GridExecutionBusy("grid_execution_busy")
+        with handle:
+            try:
+                with _process_lock(GRID_STATE_PATH + ".lock", wait=True):
+                    disk = _grid_read_snapshot()
+                if not disk and any(_GRID_DISK_BASE.get(k) for k in ("GRID_SESSIONS", "GRID_CONFIGS")):
+                    raise ValueError("grid_snapshot_missing")
+                disk = disk or {"GRID_SESSIONS": {}, "GRID_CONFIGS": {}}
+                GRID_SESSIONS = copy.deepcopy(disk["GRID_SESSIONS"])
+                GRID_CONFIGS = copy.deepcopy(disk["GRID_CONFIGS"])
+                _GRID_LOCAL_BASE = copy.deepcopy(disk)
+                _GRID_DISK_BASE = copy.deepcopy(disk)
+            except Exception as exc:
+                raise _GridStateUnavailable("grid_shared_state_unavailable") from exc
+            _GRID_EXEC_DEPTH.active = True
+            try:
+                yield
+            finally:
+                _GRID_EXEC_DEPTH.active = False
+    finally:
+        _GRID_EXEC_LOCK.release()
+
+def _grid_serialized_route(view):
+    @_grid_wraps(view)
+    def wrapped(*args, **kwargs):
+        try:
+            with _grid_execution_guard():
+                return view(*args, **kwargs)
+        except _GridStateUnavailable:
+            return err("grid_shared_state_unavailable", 503)
+    return wrapped
+
+def _grid_state_load() -> dict:
+    global _GRID_LOCAL_BASE, _GRID_DISK_BASE
+    import copy
+    try:
+        with _process_lock(GRID_STATE_PATH+".lock", wait=True):
+            data = _grid_read_snapshot()
+        _GRID_LOCAL_BASE = copy.deepcopy(data)
+        _GRID_DISK_BASE = copy.deepcopy(data)
+        return data
+    except Exception as exc:
+        print("[WARN] grid_state_load failed:", type(exc).__name__)
         return {}
 
-def _grid_state_save(state: dict) -> None:
+
+def _grid_state_save(state: dict, reset=False) -> bool:
+    import tempfile
+    global _GRID_LOCAL_BASE, _GRID_DISK_BASE
+    tmp = None
     try:
-        # Ensure persistent directory exists (Render disk mounts at /data)
-        dirpath = os.path.dirname(GRID_STATE_PATH) or '.'
-        os.makedirs(dirpath, exist_ok=True)
-        tmp = GRID_STATE_PATH + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(state, f, ensure_ascii=False)
-        os.replace(tmp, GRID_STATE_PATH)
-    except Exception as e:
-        # best-effort persistence; never crash the API because of IO
-        print('[WARN] grid_state_save failed:', e)
+        local = json.loads(json.dumps(state, ensure_ascii=False, allow_nan=False))
+        directory = os.path.dirname(GRID_STATE_PATH) or "."
+        with _process_lock(GRID_STATE_PATH+".lock", wait=True):
+            disk = _grid_read_snapshot()
+            conflicts = set()
+            missing = object()
+            sections = ("GRID_SESSIONS","GRID_CONFIGS")
+            changes = {}
+            for section in sections:
+                old = _GRID_LOCAL_BASE.get(section,{})
+                current = local[section]
+                stored = disk.setdefault(section,{})
+                base = _GRID_DISK_BASE.get(section,{})
+                changes[section] = {k for k in set(old) | set(current) if old.get(k,missing) != current.get(k,missing)}
+                for k in changes[section]:
+                    if stored.get(k,missing) != base.get(k,missing) and stored.get(k,missing) != current.get(k,missing):
+                        conflicts.add(k)
+            if conflicts and not reset:
+                print("[WARN] grid_state_save stale snapshot; conflicting items:",len(conflicts))
+                for section in sections:
+                    changes[section] -= conflicts
+                    for k in conflicts:
+                        if k in _GRID_LOCAL_BASE.get(section,{}):
+                            local[section][k] = _GRID_LOCAL_BASE[section][k]
+                        else:
+                            local[section].pop(k,None)
+                if not any(changes.values()):
+                    return False
+            for section in sections:
+                if reset:
+                    disk[section] = {}
+                    continue
+                for k in changes[section]:
+                    if k in local[section]:
+                        disk[section][k] = local[section][k]
+                    else:
+                        disk[section].pop(k,None)
+            with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=directory,
+                    prefix=".nexus-grid-",suffix=".tmp",delete=False) as out:
+                tmp = out.name
+                json.dump(disk,out,ensure_ascii=False,allow_nan=False)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp,GRID_STATE_PATH)
+            tmp = None
+            # Only advance the baseline for values this process actually observed.
+            _GRID_LOCAL_BASE = local
+            _GRID_DISK_BASE = local
+            return reset or not conflicts
+    except Exception as exc:
+        print("[WARN] grid_state_save failed:",type(exc).__name__)
+        return False
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
 
 def _trim_grid_session(sess: dict) -> dict:
     """Keep OPEN orders always; cap non-OPEN order history + fills to GRID_MAX_HISTORY."""
@@ -7858,9 +8122,9 @@ def _trim_grid_session(sess: dict) -> dict:
     return sess
 
 
-def _persist_grid_state() -> None:
+def _persist_grid_state() -> bool:
     with _GRID_PERSIST_LOCK:
-        _grid_state_save({'GRID_SESSIONS': GRID_SESSIONS, 'GRID_CONFIGS': GRID_CONFIGS})
+        return _grid_state_save({'GRID_SESSIONS': GRID_SESSIONS, 'GRID_CONFIGS': GRID_CONFIGS})
 # -------------------------
 # Persistence (SQLite) + Token utilities
 # -------------------------
@@ -9871,49 +10135,6 @@ def _try_extract_wallet_from_jwt(token: str) -> Optional[str]:
     except Exception:
         return None
         
-def _extract_wallet_from_jwt_best_effort(token: str):
-    """
-    Best-effort: decode JWT payload WITHOUT verifying signature.
-    Walk nested payload to find an EVM address (Privy-style tokens often nest wallet/address).
-    """
-    try:
-        parts = (token or "").split(".")
-        if len(parts) < 2:
-            return None
-
-        payload_b64 = parts[1]
-        payload_b64 += "=" * (-len(payload_b64) % 4)
-
-        import base64
-        import json
-
-        payload = json.loads(
-            base64.urlsafe_b64decode(payload_b64.encode("utf-8")).decode("utf-8")
-        )
-
-        candidates = []
-
-        def walk(obj):
-            if isinstance(obj, dict):
-                for k, v in obj.items():
-                    kl = str(k).lower()
-                    if kl in ("wallet", "wallet_address", "walletaddress", "address", "sub") and isinstance(v, str):
-                        candidates.append(v)
-                    walk(v)
-            elif isinstance(obj, list):
-                for it in obj:
-                    walk(it)
-
-        walk(payload)
-
-        for v in candidates:
-            if isinstance(v, str) and _looks_like_evm_addr(v):
-                return _norm_addr(v)
-
-        return None
-    except Exception:
-        return None
-
 def _pick_wallet_from_request() -> Optional[str]:
     body = request.get_json(silent=True) or {}
 
@@ -9991,12 +10212,15 @@ def _require_auth() -> Optional[str]:
     except Exception as auth_exc:
         print(f"[NEXUS AUTH] token verification error path={request.path} type={type(auth_exc).__name__}")
 
-    # (3) Privy-style JWT (best-effort decode without verification)
-    wa = _extract_wallet_from_jwt_best_effort(token)
-    if isinstance(wa, str) and _looks_like_evm_addr(wa):
-        return _norm_addr(wa)
-
-    return None
+    # A request wallet selects an account, never authenticates it.
+    if token.count(".") != 2:
+        return None
+    try:
+        requested = request.headers.get("X-Wallet-Address") or _pick_wallet_from_request()
+        return _capital_privy_wallet_from_token(token, requested) or None
+    except Exception as exc:
+        print(f"[NEXUS AUTH] Privy denied type={type(exc).__name__}")
+        return None
 
 @app.route("/api/nexus/trading/aggressive-ack", methods=["POST"])
 def api_nexus_trading_aggressive_ack():
@@ -10008,7 +10232,7 @@ def api_nexus_trading_aggressive_ack():
     or session.
     """
     body = request.get_json(silent=True) or {}
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     wa = _norm_addr(wa or body.get("wallet") or body.get("wallet_address") or body.get("walletAddress") or "")
     if not _looks_like_evm_addr(wa):
         return err("wallet required for Aggressive risk acknowledgement", 400)
@@ -10087,7 +10311,7 @@ def api_nexus_nkr_aggressive_ack():
     The frontend must still reset consent for every new NKR budget/draft.
     """
     body = request.get_json(silent=True) or {}
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     wa = _norm_addr(wa or body.get("wallet") or body.get("wallet_address") or body.get("walletAddress") or "")
     if not _looks_like_evm_addr(wa):
         return err("wallet required for Nexus NKR Aggressive acknowledgement", 400)
@@ -10159,114 +10383,6 @@ def api_nexus_nkr_aggressive_ack():
         "ts": ts,
     })
 
-
-    # ✅ Anonymous bypass (dev / SAFE mode) when NO bearer token
-    if not auth.lower().startswith("bearer "):
-        if allow_anon and (request.path.startswith("/api/grid/") or request.path.startswith("/api/ai/")):
-            return _pick_wallet_from_request()
-        return None
-
-    token = auth.split(" ", 1)[1].strip()
-
-    # ✅ Allow anonymous for Grid + AI endpoints EVEN if a Bearer token is present (Privy sends it always)
-    allow_anon = os.getenv("GRID_ALLOW_ANON", "0") == "1"
-    if allow_anon and (request.path.startswith("/api/grid/") or request.path.startswith("/api/ai/")):
-        body = request.get_json(silent=True) or {}
-        wa = (
-            body.get("wallet")
-            or body.get("wallet_address")
-            or body.get("walletAddress")
-            or request.headers.get("X-Wallet-Address")
-            or request.args.get("wallet")
-            or request.args.get("wallet_address")
-        )
-        if isinstance(wa, str) and _looks_like_evm_addr(wa):
-            return _norm_addr(wa)
-
-    # (1) Internal server API key
-    server_key = (os.getenv("NEXUS_API_KEY") or "").strip()
-    api_key_hdr = (request.headers.get("X-API-Key") or request.headers.get("x-api-key") or "").strip()
-    if server_key and api_key_hdr and secrets.compare_digest(api_key_hdr, server_key):
-        token = server_key
-
-    if server_key and secrets.compare_digest(token, server_key):
-        wa = _pick_wallet_from_request()
-        return wa  # wa is already normalized or None
-
-    # (2) Signed Nexus token issued by this backend. Token creation and
-    # verification intentionally share _AUTH_SERIALIZER. Log only the failure
-    # class/path; never log the token itself.
-    try:
-        payload = _AUTH_SERIALIZER.loads(token, max_age=60 * 60 * 24 * 30)  # 30d
-        if isinstance(payload, dict):
-            wa = payload.get("wallet") or payload.get("wallet_address") or payload.get("walletAddress")
-            if isinstance(wa, str) and _looks_like_evm_addr(wa):
-                return _norm_addr(wa)
-            print(f"[NEXUS AUTH] token payload has no valid wallet path={request.path}")
-    except SignatureExpired:
-        print(f"[NEXUS AUTH] token expired path={request.path}")
-    except BadSignature:
-        print(f"[NEXUS AUTH] bad token signature path={request.path}")
-    except Exception as auth_exc:
-        print(f"[NEXUS AUTH] token verification error path={request.path} type={type(auth_exc).__name__}")
-
-    # (3) Privy-style JWT (best-effort: decode without verification)
-    wa = _extract_wallet_from_jwt_best_effort(token)
-    if isinstance(wa, str) and _looks_like_evm_addr(wa):
-        return _norm_addr(wa)
-
-    # ✅ DEV/SAFE fallback even WITH bearer token (Privy token may not contain 0x wallet)
-    if allow_anon and (request.path.startswith("/api/grid/") or request.path.startswith("/api/ai/")):
-        return _pick_wallet_from_request()
-
-    return None
-
-    token = auth.split(" ", 1)[1].strip()
-
-    # (1) Internal server API key
-    server_key = (os.getenv("NEXUS_API_KEY") or "").strip()
-    # Accept server API key either via Authorization Bearer <key> OR X-API-Key header.
-    api_key_hdr = (request.headers.get("X-API-Key") or request.headers.get("x-api-key") or "").strip()
-    if server_key and api_key_hdr and secrets.compare_digest(api_key_hdr, server_key):
-        token = server_key
-
-    if server_key and secrets.compare_digest(token, server_key):
-        body = request.get_json(silent=True) or {}
-        wa = (
-            request.headers.get("X-Wallet-Address")
-            or request.args.get("wallet")
-            or request.args.get("wallet_address")
-            or body.get("wallet")
-            or body.get("wallet_address")
-            or body.get("walletAddress")
-        )
-        if isinstance(wa, str) and _looks_like_evm_addr(wa):
-            return _norm_addr(wa)
-        return None
-
-    # (2) Signed Nexus token issued by this backend. Token creation and
-    # verification intentionally share _AUTH_SERIALIZER. Log only the failure
-    # class/path; never log the token itself.
-    try:
-        payload = _AUTH_SERIALIZER.loads(token, max_age=60 * 60 * 24 * 30)  # 30d
-        if isinstance(payload, dict):
-            wa = payload.get("wallet") or payload.get("wallet_address") or payload.get("walletAddress")
-            if isinstance(wa, str) and _looks_like_evm_addr(wa):
-                return _norm_addr(wa)
-            print(f"[NEXUS AUTH] token payload has no valid wallet path={request.path}")
-    except SignatureExpired:
-        print(f"[NEXUS AUTH] token expired path={request.path}")
-    except BadSignature:
-        print(f"[NEXUS AUTH] bad token signature path={request.path}")
-    except Exception as auth_exc:
-        print(f"[NEXUS AUTH] token verification error path={request.path} type={type(auth_exc).__name__}")
-
-    # (3) Privy-style JWT (best-effort: decode without verification)
-    wa = _extract_wallet_from_jwt_best_effort(token)
-    if isinstance(wa, str) and _looks_like_evm_addr(wa):
-        return _norm_addr(wa)
-
-    return None
 
 def issue_token(wallet_address: str) -> str:
     wa = _norm_addr(wallet_address)
@@ -13715,7 +13831,7 @@ def _grid_add_order_to_sessions(item_id: str, order: dict) -> None:
             _grid_sessions_set(it, sess)
 
 def _get_owned_session(item_id: str, wa: str) -> Optional[dict]:
-    """Return the grid session if it belongs to wallet `wa`. Legacy sessions without owner are treated as owned.
+    """Return the grid session if it belongs to wallet `wa`. Unassigned legacy sessions are excluded.
     Also tolerates item-id variants to keep orders visible across devices/versions.
     """
     for it in _grid_item_variants(item_id):
@@ -13723,12 +13839,8 @@ def _get_owned_session(item_id: str, wa: str) -> Optional[dict]:
         if not isinstance(sess, dict):
             continue
         owner = _norm_addr(sess.get("wallet_address") or "")
-        if not owner or owner == _norm_addr(wa):
+        if owner and owner == _norm_addr(wa):
             return sess
-    return None
-    owner = _norm_addr(sess.get("wallet_address") or "")
-    if not owner or owner == _norm_addr(wa):
-        return sess
     return None
 
 
@@ -13840,8 +13952,9 @@ def _hydrate_grid_session_from_db(item_id: str, wa: str) -> Optional[dict]:
         sess["wallet_address"] = _norm_addr(wa)
         sess["item"] = item_eff
         sess["item_id"] = item_eff
-        sess.setdefault("running", True)
-        sess.setdefault("stopped", False)
+        sess.setdefault("running", False)
+        sess.setdefault("stopped", True)
+        sess.setdefault("autorun", False)
         sess["ticks"] = max(int(sess.get("ticks") or 0), int(best_tick or 0))
         if best_price is not None and sess.get("price") is None:
             sess["price"] = best_price
@@ -14171,6 +14284,7 @@ GRID_AUTORUN: Dict[str, Dict[str, Any]] = {}  # item_id -> autorun worker state
 # A short SQLite lease guarantees that only one process owns a Grid ticker per item.
 _GRID_AUTORUN_OWNER_TOKEN = f"{os.getpid()}:{uuid.uuid4().hex}"
 _GRID_AUTORUN_RESTORE_LOCK = threading.RLock()
+_GRID_AUTORUN_START_LOCK = threading.RLock()
 _GRID_AUTORUN_RESTORE_LAST_TS = 0.0
 _GRID_AUTORUN_RESTORE_INTERVAL_SEC = 1.0
 
@@ -17084,7 +17198,7 @@ def api_vault_profit_payout_settings():
 
 @app.route("/api/rotation-sessions/<session_id>", methods=["DELETE"])
 def api_rotation_session_delete(session_id):
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     sid = str(session_id or "").strip()
@@ -17794,7 +17908,7 @@ def api_rotation_sessions():
     The browser is not allowed to create, retain, hydrate or resurrect NKR session
     rows. CoreVault/backend lifecycle data is the single source of truth.
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
 
@@ -19182,16 +19296,9 @@ def _nexus_trading_decide_slot(slot: dict, global_cfg: dict | None = None) -> di
 @app.route("/api/nexus/trading/risk-decision", methods=["POST"])
 def api_nexus_trading_risk_decision():
     body = request.get_json(silent=True) or {}
-    wallet = (
-        body.get("wallet")
-        or body.get("wallet_address")
-        or request.headers.get("X-Wallet-Address")
-        or ""
-    )
-    wa = _norm_addr(wallet)
-    # Keep endpoint useful in local/demo mode even if wallet is not connected yet.
-    if wallet and not _looks_like_evm_addr(wa):
-        return jsonify({"status": "error", "error": "invalid wallet", "wallet": wa, "ts": now_ts()}), 400
+    wa, error_response = _nexus_wallet_from_request()
+    if error_response:
+        return error_response
 
     queue = body.get("queue") if isinstance(body.get("queue"), list) else []
     cfg = body.get("config") if isinstance(body.get("config"), dict) else {}
@@ -19239,16 +19346,9 @@ def api_nexus_trading_risk_decision():
 
 @app.route("/api/nexus/trading/hold-state", methods=["GET", "POST"])
 def api_nexus_trading_hold_state():
-    wallet = (
-        request.args.get("wallet")
-        or request.args.get("wallet_address")
-        or request.headers.get("X-Wallet-Address")
-        or (request.get_json(silent=True) or {}).get("wallet")
-        or ""
-    )
-    wa = _norm_addr(wallet)
-    if not _looks_like_evm_addr(wa):
-        return jsonify({"status": "error", "error": "invalid wallet", "wallet": wa, "ts": now_ts()}), 400
+    wa, error_response = _nexus_wallet_from_request()
+    if error_response:
+        return error_response
 
     body = request.get_json(silent=True) or {}
     conn = _db()
@@ -19405,22 +19505,30 @@ def _nexus_json_load(value, fallback):
     except Exception:
         return fallback
 
+def _session_identity():
+    """Authenticate first, then check every supplied wallet selector."""
+    wa = _grid_verified_user_wallet()
+    if not wa:
+        return ""
+    body = request.get_json(silent=True)
+    for name in ("wallet", "wallet_address", "walletAddress"):
+        values = list(request.args.getlist(name))
+        if isinstance(body, dict) and name in body:
+            values.append(body[name])
+        for value in values:
+            if value is None or value == "":
+                continue
+            if not isinstance(value, str) or _norm_addr(value) != wa:
+                return ""
+    return wa
+
+
 def _nexus_wallet_from_request():
-    body = request.get_json(silent=True) or {}
-    wallet = (
-        request.args.get("wallet")
-        or request.args.get("wallet_address")
-        or request.headers.get("X-Wallet-Address")
-        or request.headers.get("x-wallet-address")
-        or body.get("wallet")
-        or body.get("wallet_address")
-        or body.get("walletAddress")
-        or ""
-    )
-    wa = _norm_addr(wallet)
-    if not wa or not _looks_like_evm_addr(wa):
-        return "", (jsonify({"status": "error", "error": "invalid wallet", "wallet": wa, "ts": now_ts()}), 400)
+    wa = _session_identity()
+    if not wa:
+        return "", (jsonify({"status": "error", "error": "verified_wallet_required", "ts": now_ts()}), 401)
     return wa, None
+
 
 def _nexus_queue_row_to_dict(row) -> dict:
     meta = _nexus_json_load(row["meta_json"], {})
@@ -21446,15 +21554,9 @@ def api_trader_stop_all_live():
 
 @app.route("/api/nexus/trading/state", methods=["GET"])
 def api_nexus_trading_state():
-    wallet = (
-        request.args.get("wallet")
-        or request.args.get("wallet_address")
-        or request.headers.get("X-Wallet-Address")
-        or ""
-    )
-    wa = _norm_addr(wallet)
-    if wallet and not _looks_like_evm_addr(wa):
-        return jsonify({"status": "error", "error": "invalid wallet", "wallet": wa, "ts": now_ts()}), 400
+    wa, error_response = _nexus_wallet_from_request()
+    if error_response:
+        return error_response
     access = _compute_access_status(wa) if wa else _access_apply_strategist_meta(_access_defaults(), None)
     hold_state = _nexus_trading_hold_row_to_dict(None)
     risk_state = _nexus_risk_state_default()
@@ -25724,6 +25826,7 @@ def _grid_block_unsigned_mutations():
 
 
 @app.route("/api/grid/start", methods=["POST"])
+@_grid_serialized_route
 def api_grid_start():
     body = request.get_json(silent=True) or {}
     wa = _grid_verified_user_wallet()
@@ -25950,6 +26053,7 @@ def api_grid_execute():
     return api_grid_tick()
 
 @app.route("/api/grid/tick", methods=["GET", "POST"])
+@_grid_serialized_route
 def api_grid_tick():
     if request.method == "GET":
         item_id = request.args.get("item") or request.args.get("item_id")
@@ -25978,6 +26082,8 @@ def api_grid_tick():
                 session = _grid_refresh_session_orders_from_db(item_id, wa, chain_eff) or session
         if not session:
             return err("grid not started (press Start first)", 404)
+        if not _grid_autorun_snapshot_allows(item_id, session, require_autorun=False):
+            return err("grid_session_not_running", 409)
     
         # ✅ Prefer explicit live price from frontend; otherwise use cached snapshot/live market price.
         new_price = None
@@ -26161,9 +26267,12 @@ def api_grid_tick():
 @app.route("/api/grid/summary", methods=["GET"])
 def api_grid_summary():
     """Return per-item grid summary incl. PnL and running status."""
+    wa = _session_identity()
+    if not wa:
+        return err("verified_wallet_required", 401)
     out = []
     for item_id, sess in (GRID_SESSIONS or {}).items():
-        if not isinstance(sess, dict):
+        if not isinstance(sess, dict) or _norm_addr(sess.get("wallet_address") or "") != wa:
             continue
         _ensure_pnl(sess)
         out.append({
@@ -26182,6 +26291,7 @@ def api_grid_summary():
     out.sort(key=lambda x: x.get("item") or "")
     return jsonify({"items": out})
 @app.route("/api/grid/stop", methods=["POST"])
+@_grid_serialized_route
 def api_grid_stop():
     """Stop a grid session, or stop a single order when an order id is provided.
 
@@ -26195,7 +26305,7 @@ def api_grid_stop():
         if callable(fn):
             return fn()
 
-    wa = _require_auth()
+    wa = _session_identity()
     if not wa:
         return err("unauthorized", 401)
     item_id = body.get("item") or body.get("item_id")
@@ -26213,7 +26323,7 @@ def api_grid_stop():
             conn_ui.close()
     except Exception:
         pass
-    session = GRID_SESSIONS.get(item_id)
+    session = _get_owned_session(item_id, wa)
     if not isinstance(session, dict):
         return err("grid not started (press Start first)", 404)
 
@@ -26235,7 +26345,8 @@ def api_grid_stop():
             o["cancelled_ts"] = now
     session["stopped"] = True
     session["running"] = False
-    _grid_sessions_set(item_id, _trim_grid_session(session))
+    if GRID_SESSIONS.get(item_id) is session:
+        GRID_SESSIONS[item_id] = _trim_grid_session(session)
     try:
         _grid_sync_session_orders_to_db(session.get("wallet_address") or wa, item_id, session.get("orders") or [], chain=chain_eff or _grid_chain_key(item_id), current_price=session.get("price"))
     except Exception:
@@ -26254,17 +26365,22 @@ def api_grid_stop():
     except Exception:
         visible = {"orders": []}
 
-    _persist_grid_state()
+    if not _persist_grid_state():
+        return err("grid_stop_persistence_conflict", 409)
     return jsonify({"status": "ok", "item": item_id, "active_item": item_id, "active_chain": chain_eff, "stopped": True, **visible, "orders_source": "sqlite", "ts": now})
 
 
 
 @app.route("/api/grid/stop_all", methods=["POST"])
+@_grid_serialized_route
 def api_grid_stop_all():
-    """Stop ALL grid sessions: cancel OPEN orders, keep history."""
+    """Stop this wallet’s grid sessions: cancel OPEN orders, keep history."""
+    wa = _session_identity()
+    if not wa:
+        return err("verified_wallet_required", 401)
     now = now_ts()
-    for item_id, session in (GRID_SESSIONS or {}).items():
-        if not isinstance(session, dict):
+    for item_id, session in list((GRID_SESSIONS or {}).items()):
+        if not isinstance(session, dict) or _norm_addr(session.get("wallet_address") or "") != wa:
             continue
         for o in session.get("orders") or []:
             if isinstance(o, dict) and o.get("status") == "OPEN":
@@ -26281,11 +26397,31 @@ def api_grid_stop_all():
                     pass
                 o["cancelled_ts"] = now
         session["stopped"] = True
-        _grid_sessions_set(item_id, _trim_grid_session(session))
-    _persist_grid_state()
-    return jsonify({"status":"ok","stopped_all": True, "ts": now})
+        session["running"] = False
+        GRID_SESSIONS[item_id] = _trim_grid_session(session)
+    if not _persist_grid_state():
+        return err("grid_stop_all_persistence_conflict", 409)
+    # Stop intent is durable before touching SQLite. On DB failure, never
+    # restart these sessions; the caller can safely retry the cancellation.
+    try:
+        conn = _db()
+        try:
+            with DB_WRITE_LOCK:
+                cur = conn.execute(
+                    "UPDATE grid_orders SET status='CANCELLED', cancelled_ts=COALESCE(cancelled_ts, ?), updated_ts=? "
+                    "WHERE wallet_address=? AND status='OPEN'",
+                    (now, now, wa),
+                )
+                cancelled = max(0, int(cur.rowcount or 0))
+                conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        return err("grid_stop_all_sqlite_failed_retry", 503)
+    return jsonify({"status":"ok","stopped_all": True, "cancelled_orders": cancelled, "ts": now})
 
 @app.route("/api/grid/history/clear", methods=["POST"])
+@_grid_serialized_route
 def api_grid_history_clear():
     """Clear history to free space.
 
@@ -26293,20 +26429,23 @@ def api_grid_history_clear():
       { "all": true } -> clears FILLED/EXPIRED/CANCELLED + fills for all items (keeps OPEN)
       { "item": "BTC" } -> same but only one item
     """
+    wa = _session_identity()
+    if not wa:
+        return err("verified_wallet_required", 401)
     body = request.get_json(silent=True) or {}
     item = body.get("item")
     clear_all = bool(body.get("all", False)) or (item is None and bool(body.get("clear_all", False)))
 
     def _clear_one(item_id: str):
         sess = GRID_SESSIONS.get(item_id)
-        if not isinstance(sess, dict):
+        if not isinstance(sess, dict) or _norm_addr(sess.get("wallet_address") or "") != wa:
             return
         orders = sess.get("orders") if isinstance(sess.get("orders"), list) else []
         open_orders = [o for o in orders if isinstance(o, dict) and o.get("status") == "OPEN"]
         sess["orders"] = open_orders
         sess["fills"] = []
         sess.pop("filled_now", None)
-        _grid_sessions_set(item_id, sess)
+        GRID_SESSIONS[item_id] = sess
 
     if clear_all:
         for item_id in list((GRID_SESSIONS or {}).keys()):
@@ -26320,16 +26459,22 @@ def api_grid_history_clear():
     return jsonify({"status":"ok","cleared": True, "all": clear_all, "item": item, "ts": now_ts()})
 
 @app.route("/api/grid/reset_all", methods=["POST"])
+@_grid_serialized_route
 def api_grid_reset_all():
     """Hard reset: delete ALL sessions and configs."""
-    GRID_SESSIONS.clear()
-    GRID_CONFIGS.clear()
-    _persist_grid_state()
+    _, denied = _require_owner_system_info()
+    if denied:
+        return denied
+    with _GRID_EXEC_LOCK, _GRID_PERSIST_LOCK:
+        if not _grid_state_save({"GRID_SESSIONS": {}, "GRID_CONFIGS": {}}, reset=True):
+            return err("grid_reset_persistence_failed", 503)
+        GRID_SESSIONS.clear()
+        GRID_CONFIGS.clear()
     return jsonify({"status":"ok","reset_all": True, "ts": now_ts()})
 
 @app.route("/api/grid/ui/state", methods=["GET", "POST"])
 def api_grid_ui_state():
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return jsonify({"status": "error", "error": "unauthorized", "ts": now_ts()}), 401
 
@@ -26353,8 +26498,9 @@ def api_grid_ui_state():
         conn.close()
 
 @app.route("/api/grid/init", methods=["GET"])
+@_grid_serialized_route
 def api_grid_init():
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return jsonify({"status": "error", "error": "unauthorized", "ts": now_ts()}), 401
 
@@ -26447,7 +26593,7 @@ def api_grid_orders():
     SQLite grid_orders is the single source of truth for the UI.
     GRID_SESSIONS can still hold runtime/tick data, but never decides visible order state.
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
 
     if not wa:
         item_id = request.args.get("item") or request.args.get("item_id")
@@ -26645,6 +26791,7 @@ def api_grid_budgets_by_chain():
 
 @app.route("/api/grid/order/stop", methods=["POST"])
 @app.route("/api/grid/order/pause", methods=["POST"])
+@_grid_serialized_route
 def api_grid_order_stop():
     """ENGINE-367 Pause: order → PAUSED + on-chain setSessionPaused(true) for GRID session.
 
@@ -26714,6 +26861,7 @@ def api_grid_order_stop():
     })
 
 @app.route("/api/grid/order/delete", methods=["POST", "DELETE"])
+@_grid_serialized_route
 def api_grid_order_delete():
     """ENGINE-367 Stop: remove order + finalize GRID CoreVault session (like NKR/Trader Stop).
 
@@ -26784,6 +26932,7 @@ def api_grid_order_delete():
 @app.route("/api/grid/order/resume", methods=["POST"])
 @app.route("/api/grid/order/start", methods=["POST"])
 @app.route("/api/grid/order/restart", methods=["POST"])
+@_grid_serialized_route
 def api_grid_order_resume():
     """ENGINE-367 Resume: order → OPEN + on-chain setSessionPaused(false)."""
     wa = _require_auth()
@@ -26863,6 +27012,12 @@ def api_grid_config():
         return err("missing 'item' query param", 400)
 
     item_id = str(item_id)
+    wa = _session_identity()
+    if not wa:
+        return err("verified_wallet_required", 401)
+    current = GRID_SESSIONS.get(item_id)
+    if not isinstance(current, dict) or _norm_addr(current.get("wallet_address") or "") != wa:
+        return err("grid session not found", 404)
     cfg = GRID_CONFIGS.get(item_id)
     if not cfg:
         return err("no config for item (start grid first)", 404)
@@ -26873,6 +27028,7 @@ def api_grid_config():
 
 
 @app.route("/api/grid/autorun", methods=["POST"])
+@_grid_serialized_route
 def api_grid_autorun():
     """
     Enable/disable automatic ticking with real live prices.
@@ -26904,20 +27060,23 @@ def api_grid_autorun():
     except Exception:
         interval = 10.0
 
-    cur = GRID_AUTORUN.pop(item_id, None)
-    if cur and cur.get("stop"):
-        try:
+    worker_key = _grid_autorun_worker_key(item_id, session)
+    if not worker_key:
+        return err("grid_worker_identity_unknown", 409)
+    with _GRID_AUTORUN_START_LOCK:
+        cur = GRID_AUTORUN.get(worker_key)
+        if cur and cur.get("stop") and (not enable or cur.get("interval") != interval):
+            # Keep the entry until the old thread really exits.
             cur["stop"].set()
-        except Exception:
-            pass
 
     try:
         session["autorun"] = bool(enable)
         session["autorun_interval"] = interval
         _grid_sessions_set(item_id, session)
-        _persist_grid_state()
+        if not _persist_grid_state():
+            return err("grid_autorun_persistence_conflict", 409)
     except Exception:
-        pass
+        return err("grid_autorun_persistence_unavailable", 503)
 
     if not enable:
         return jsonify({"status": "ok", "item": item_id, "autorun": False, "interval": interval})
@@ -29280,6 +29439,7 @@ def api_nexus_capital_route_audit():
 
 
 @app.route("/api/grid/manual/add", methods=["POST"])
+@_grid_serialized_route
 def api_grid_manual_add():
     """Add a manual order (OPEN) into an existing grid session.
 
@@ -35956,6 +36116,12 @@ def _sim_tick(session: dict, new_price: Optional[float] = None) -> dict:
                     o["status"] = "OPEN"
                     o["sell_pending"] = True
                     o["sell_pending_reason"] = str((o.get("vault_exit") or {}).get("reason") or "vault_exit_not_confirmed")[:240]
+                    if (o.get("vault_exit") or {}).get("attempted"):
+                        _history_worker_issue(session.get("wallet_address"), "GRID",
+                            o.get("chain") or session.get("chain") or "",
+                            session.get("onchain_session_id") or "",
+                            o.get("original_asset") or o.get("symbol") or session.get("item_id") or "",
+                            "SELL", o["sell_pending_reason"], o.get("id") or o.get("order_id") or "")
                     continue
 
                 # ENGINE-476: swap done → FILLED, order leaves open grid list
@@ -36147,41 +36313,119 @@ def _restore_persisted_grid_autoruns() -> None:
         if nowf - float(_GRID_AUTORUN_RESTORE_LAST_TS or 0.0) < _GRID_AUTORUN_RESTORE_INTERVAL_SEC:
             return
         _GRID_AUTORUN_RESTORE_LAST_TS = nowf
-    for item_id, sess in list((GRID_SESSIONS or {}).items()):
-        if not isinstance(sess, dict):
-            continue
-        running = bool(sess.get("running", True)) and not bool(sess.get("stopped", False))
-        autorun = bool(sess.get("autorun", True))
-        if not running or not autorun:
-            continue
-        try:
-            interval = max(2.0, float(sess.get("autorun_interval") or 10.0))
-        except Exception:
-            interval = 10.0
-        _ensure_grid_autorun(str(item_id), interval)
+    try:
+        with _grid_execution_guard(wait=False):
+            for item_id, sess in list((GRID_SESSIONS or {}).items()):
+                if not isinstance(sess, dict):
+                    continue
+                running = sess.get("running") is True and not bool(sess.get("stopped", False))
+                autorun = sess.get("autorun") is True
+                if not running or not autorun:
+                    continue
+                try:
+                    interval = max(2.0, float(sess.get("autorun_interval") or 10.0))
+                except Exception:
+                    interval = 10.0
+                _ensure_grid_autorun(str(item_id), interval)
+    except _GridExecutionBusy:
+        # This hook also runs on ordinary HTTP requests; never wait for Grid RPC.
+        return
+
+
+def _grid_autorun_worker_key(item_id: str, session: dict) -> str:
+    """Normalize native legacy aliases; reject contradictory/unknown chains."""
+    if not isinstance(session, dict):
+        return ""
+    raw = str(item_id or "").strip().upper()
+    if not raw:
+        return ""
+    explicit = raw.split(":", 1)[0] if ":" in raw else ""
+    item_chain = _normalize_chain_key(explicit or _grid_chain_key(raw))
+    stored_chain = _normalize_chain_key(session.get("chain") or "")
+    if item_chain and stored_chain and item_chain != stored_chain:
+        return ""
+    chain = item_chain or stored_chain
+    if chain not in _CHAIN_ID_BY_KEY:
+        return ""
+    symbol = raw.split(":", 1)[-1].strip()
+    return f"{chain}:{symbol}" if symbol else ""
+
+
+def _grid_autorun_snapshot_allows(item_id: str, session: dict, require_autorun=True) -> bool:
+    """Fail closed if shared persisted state no longer permits this worker."""
+    if not isinstance(session, dict):
+        return False
+    key = _grid_autorun_worker_key(item_id, session)
+    owner = _norm_addr(session.get("wallet_address") or "")
+    if not key or not owner:
+        return False
+    try:
+        with _process_lock(GRID_STATE_PATH + ".lock", wait=True):
+            snapshot = _grid_read_snapshot()
+        matched = False
+        for alias, saved in snapshot.get("GRID_SESSIONS", {}).items():
+            if _grid_autorun_worker_key(alias, saved) != key:
+                continue
+            if _norm_addr(saved.get("wallet_address") or "") != owner:
+                return False
+            if saved.get("stopped") or saved.get("running") is not True or (require_autorun and saved.get("autorun") is not True):
+                return False
+            matched = True
+        return matched
+    except Exception:
+        return False
+
+
+def _grid_autorun_guard_path(worker_key: str) -> str:
+    import hashlib
+    return GRID_STATE_PATH + ".worker-" + hashlib.sha256(worker_key.encode("utf-8")).hexdigest() + ".lock"
+
+
+def _grid_autorun_run_locked(item_id, worker_key, stop_evt, interval, guard):
+    """Hold the OS lock until the old loop has completely returned."""
+    try:
+        with guard:
+            _autorun_loop(item_id, stop_evt, interval)
+    finally:
+        with _GRID_AUTORUN_START_LOCK:
+            cur = GRID_AUTORUN.get(worker_key)
+            if cur and cur.get("thread") is threading.current_thread():
+                GRID_AUTORUN.pop(worker_key, None)
 
 
 def _ensure_grid_autorun(item_id: str, interval: float = 10.0) -> None:
-    """Start exactly one live Grid ticker across all Gunicorn processes."""
+    """Start at most one ticker per canonical asset on the shared disk."""
     item_id = str(item_id or "").strip()
-    if not item_id:
+    worker_key = _grid_autorun_worker_key(item_id, GRID_SESSIONS.get(item_id))
+    if not worker_key or not _grid_autorun_snapshot_allows(item_id, GRID_SESSIONS.get(item_id)):
         return
     interval = max(2.0, float(interval or 10.0))
-    current = GRID_AUTORUN.get(item_id)
-    if current and current.get("thread") and current["thread"].is_alive():
-        _grid_autorun_lease_acquire(item_id, interval)
-        return
-    if not _grid_autorun_lease_acquire(item_id, interval):
-        return
-    stop_evt = threading.Event()
-    th = threading.Thread(
-        target=_autorun_loop,
-        args=(item_id, stop_evt, interval),
-        daemon=True,
-        name=f"grid-live-worker-{item_id}-{int(time.time())}",
-    )
-    GRID_AUTORUN[item_id] = {"stop": stop_evt, "thread": th, "interval": interval}
-    th.start()
+    with _GRID_AUTORUN_START_LOCK:
+        current = GRID_AUTORUN.get(worker_key)
+        if current and current.get("thread") and current["thread"].is_alive():
+            return
+        guard = _process_lock(_grid_autorun_guard_path(worker_key))
+        if guard is None:
+            return
+        try:
+            # The SQLite lease remains for compatibility, not as the sole lock.
+            if not _grid_autorun_lease_acquire(item_id, interval):
+                guard.close()
+                return
+            stop_evt = threading.Event()
+            th = threading.Thread(
+                target=_grid_autorun_run_locked,
+                args=(item_id, worker_key, stop_evt, interval, guard),
+                daemon=True,
+                name=f"grid-live-worker-{item_id}-{int(time.time())}",
+            )
+            GRID_AUTORUN[worker_key] = {"stop": stop_evt, "thread": th, "interval": interval}
+            th.start()
+        except BaseException:
+            GRID_AUTORUN.pop(worker_key, None)
+            _grid_autorun_lease_release(item_id)
+            guard.close()
+            raise
     # ENGINE-459: publish worker liveness immediately; the first market tick may
     # still be doing network/RPC work, but System Info must not look dead meanwhile.
     try:
@@ -36315,120 +36559,123 @@ def _autorun_loop(item_id: str, stop_evt: threading.Event, interval: float):
             if not _grid_autorun_lease_acquire(item_id, interval):
                 break
             try:
-                session = GRID_SESSIONS.get(item_id)
-                if session and bool(session.get("running", True)) and not bool(session.get("stopped", False)):
-                    # ENGINE-461: SQLite is the authoritative order source. Refresh it
-                    # before every autorun decision so target/max-loss changes and the
-                    # persisted OPEN state cannot be missed by a stale RAM session.
-                    wa = str(session.get("wallet_address") or "")
-                    if wa:
+                with _grid_execution_guard():
+                    if stop_evt.is_set():
+                        break
+                    session = GRID_SESSIONS.get(item_id)
+                    if not _grid_autorun_snapshot_allows(item_id, session):
+                        break
+                    if session and bool(session.get("running", True)) and not bool(session.get("stopped", False)) and bool(session.get("autorun", True)):
+                        # ENGINE-461: SQLite is the authoritative order source. Refresh it
+                        # before every autorun decision so target/max-loss changes and the
+                        # persisted OPEN state cannot be missed by a stale RAM session.
+                        wa = str(session.get("wallet_address") or "")
+                        if wa:
+                            session = _grid_refresh_session_orders_from_db(item_id, wa, _grid_chain_key(item_id))
+                            if not isinstance(session, dict):
+                                break
+                            # ENGINE-462: repair the exact legacy state seen in production:
+                            # FILLED locally, no sell transaction, asset still in Vault.
+                            try:
+                                session = _grid_recover_false_filled_exit_orders(item_id, session) or session
+                            except Exception as recovery_exc:
+                                _live_engine_mark(
+                                    "GRID", status="running", decision="FALSE_FILLED_RECOVERY_ERROR",
+                                    reason="Grid false-FILLED recovery could not complete this tick",
+                                    last_error=str(recovery_exc)[:500],
+                                )
+
+                        # Resolve a fresh backend price. _get_live_price_for_item requires
+                        # snapshot metadata; after deploy that metadata may be absent. Fall
+                        # back to the same static CoinGecko mapping used by /api/grid/tick.
+                        p = _get_live_price_for_item(item_id)
+                        if p is None or not (float(p or 0.0) > 0):
+                            try:
+                                sym = _symbol_from_item(item_id)
+                                cg_id = _STATIC_CG_IDS.get(sym) or COINGECKO_KNOWN.get(sym)
+                                if cg_id:
+                                    live = _cg_market_snapshot(str(cg_id)) or {}
+                                    p2 = float(live.get("price") or live.get("current_price") or 0.0)
+                                    if p2 > 0:
+                                        p = p2
+                                        snap_data = {"ts": now_ts(), "data": {"id": cg_id, "mode": "market", "symbol": sym, "price": p2}}
+                                        for it in _grid_item_variants(item_id):
+                                            SNAPSHOTS[it] = snap_data
+                            except Exception:
+                                p = None
+                        if stop_evt.is_set() or not _grid_autorun_snapshot_allows(item_id, session):
+                            break
+                        updated = _sim_tick(session, new_price=p)
+                        _grid_sessions_set(item_id, _trim_grid_session(updated))
                         try:
-                            session = _grid_refresh_session_orders_from_db(item_id, wa, _grid_chain_key(item_id)) or session
+                            _grid_sync_session_orders_to_db(
+                                session.get("wallet_address") or "", item_id,
+                                updated.get("orders") or [], chain=_grid_chain_key(item_id), current_price=updated.get("price")
+                            )
                         except Exception:
                             pass
-                        # ENGINE-462: repair the exact legacy state seen in production:
-                        # FILLED locally, no sell transaction, asset still in Vault.
-                        try:
-                            session = _grid_recover_false_filled_exit_orders(item_id, session) or session
-                        except Exception as recovery_exc:
-                            _live_engine_mark(
-                                "GRID", status="running", decision="FALSE_FILLED_RECOVERY_ERROR",
-                                reason="Grid false-FILLED recovery could not complete this tick",
-                                last_error=str(recovery_exc)[:500],
-                            )
-
-                    # Resolve a fresh backend price. _get_live_price_for_item requires
-                    # snapshot metadata; after deploy that metadata may be absent. Fall
-                    # back to the same static CoinGecko mapping used by /api/grid/tick.
-                    p = _get_live_price_for_item(item_id)
-                    if p is None or not (float(p or 0.0) > 0):
-                        try:
-                            sym = _symbol_from_item(item_id)
-                            cg_id = _STATIC_CG_IDS.get(sym) or COINGECKO_KNOWN.get(sym)
-                            if cg_id:
-                                live = _cg_market_snapshot(str(cg_id)) or {}
-                                p2 = float(live.get("price") or live.get("current_price") or 0.0)
-                                if p2 > 0:
-                                    p = p2
-                                    snap_data = {"ts": now_ts(), "data": {"id": cg_id, "mode": "market", "symbol": sym, "price": p2}}
-                                    for it in _grid_item_variants(item_id):
-                                        SNAPSHOTS[it] = snap_data
-                        except Exception:
-                            p = None
-                    updated = _sim_tick(session, new_price=p)
-                    _grid_sessions_set(item_id, _trim_grid_session(updated))
-                    try:
-                        _grid_sync_session_orders_to_db(
-                            session.get("wallet_address") or "", item_id,
-                            updated.get("orders") or [], chain=_grid_chain_key(item_id), current_price=updated.get("price")
-                        )
-                    except Exception:
-                        pass
-                    _persist_grid_state()
-                    open_orders = [o for o in (updated.get("orders") or []) if isinstance(o, dict) and str(o.get("status") or "").upper() == "OPEN"]
-                    symbol = _symbol_from_item(item_id)
-                    pending_sells = [o for o in open_orders if o.get("sell_pending") or (o.get("vault_exit") if isinstance(o.get("vault_exit"), dict) else None)]
-                    filled_now = int(updated.get("filled_now") or 0)
-                    px = float(updated.get("price") or p or 0)
-                    if filled_now > 0:
-                        decision = "VAULT_SELL_FILLED"
-                        reason = f"Grid filled {filled_now} order(s) on {_grid_chain_key(item_id)}"
-                        last_err = ""
-                        pending_tx = ""
-                        for o in (updated.get("orders") or []):
-                            if isinstance(o, dict) and str(o.get("status") or "").upper() == "FILLED" and o.get("tx_hash"):
-                                pending_tx = str(o.get("tx_hash") or "")
-                                break
-                    elif pending_sells:
-                        pr = str((pending_sells[0].get("sell_pending_reason") or (pending_sells[0].get("vault_exit") or {}).get("reason") or "sell_pending"))[:200]
-                        decision = "VAULT_SELL_RETRY"
-                        reason = f"Target hit · Vault sell pending: {pr}"
-                        last_err = pr
-                        pending_tx = ""
-                    elif open_orders:
-                        # Surface whether live price is already at/above any SELL target.
-                        hit_info = []
-                        for o in open_orders:
-                            if str(o.get("side") or "").upper() != "SELL":
-                                continue
-                            try:
-                                top = float(o.get("price") or 0)
-                            except Exception:
-                                top = 0.0
-                            if top > 0 and px + max(1e-12, abs(top) * 1e-9) >= top:
-                                hit_info.append(f"live {px} >= target {top}")
-                        if hit_info:
-                            decision = "SELL_TARGET_HIT_NO_EXIT"
-                            reason = f"Price at target but sell did not execute: {hit_info[0]}"
-                            last_err = hit_info[0]
-                        else:
-                            decision = "MONITOR"
-                            reason = f"Monitoring {len(open_orders)} active Grid order(s) on {_grid_chain_key(item_id)}"
+                        _persist_grid_state()
+                        open_orders = [o for o in (updated.get("orders") or []) if isinstance(o, dict) and str(o.get("status") or "").upper() == "OPEN"]
+                        symbol = _symbol_from_item(item_id)
+                        pending_sells = [o for o in open_orders if o.get("sell_pending") or (o.get("vault_exit") if isinstance(o.get("vault_exit"), dict) else None)]
+                        filled_now = int(updated.get("filled_now") or 0)
+                        px = float(updated.get("price") or p or 0)
+                        if filled_now > 0:
+                            decision = "VAULT_SELL_FILLED"
+                            reason = f"Grid filled {filled_now} order(s) on {_grid_chain_key(item_id)}"
                             last_err = ""
-                        pending_tx = ""
+                            pending_tx = ""
+                            for o in (updated.get("orders") or []):
+                                if isinstance(o, dict) and str(o.get("status") or "").upper() == "FILLED" and o.get("tx_hash"):
+                                    pending_tx = str(o.get("tx_hash") or "")
+                                    break
+                        elif pending_sells:
+                            pr = str((pending_sells[0].get("sell_pending_reason") or (pending_sells[0].get("vault_exit") or {}).get("reason") or "sell_pending"))[:200]
+                            decision = "VAULT_SELL_RETRY"
+                            reason = f"Target hit · Vault sell pending: {pr}"
+                            last_err = pr
+                            pending_tx = ""
+                        elif open_orders:
+                            # Surface whether live price is already at/above any SELL target.
+                            hit_info = []
+                            for o in open_orders:
+                                if str(o.get("side") or "").upper() != "SELL":
+                                    continue
+                                try:
+                                    top = float(o.get("price") or 0)
+                                except Exception:
+                                    top = 0.0
+                                if top > 0 and px + max(1e-12, abs(top) * 1e-9) >= top:
+                                    hit_info.append(f"live {px} >= target {top}")
+                            if hit_info:
+                                decision = "SELL_TARGET_HIT_NO_EXIT"
+                                reason = f"Price at target but sell did not execute: {hit_info[0]}"
+                                last_err = hit_info[0]
+                            else:
+                                decision = "MONITOR"
+                                reason = f"Monitoring {len(open_orders)} active Grid order(s) on {_grid_chain_key(item_id)}"
+                                last_err = ""
+                            pending_tx = ""
+                        else:
+                            decision = "IDLE"
+                            reason = "No open Grid orders"
+                            last_err = ""
+                            pending_tx = ""
+                        _live_engine_mark(
+                            "GRID", tick=True, status="running", assets_scanned=1,
+                            tradable_assets=(1 if open_orders else 0), best_candidate=symbol,
+                            candidate_price=px,
+                            decision=decision, reason=reason,
+                            last_error=last_err, pending_tx=pending_tx,
+                        )
                     else:
-                        decision = "IDLE"
-                        reason = "No open Grid orders"
-                        last_err = ""
-                        pending_tx = ""
-                    _live_engine_mark(
-                        "GRID", tick=True, status="running", assets_scanned=1,
-                        tradable_assets=(1 if open_orders else 0), best_candidate=symbol,
-                        candidate_price=px,
-                        decision=decision, reason=reason,
-                        last_error=last_err, pending_tx=pending_tx,
-                    )
-                else:
-                    _live_engine_mark("GRID", status="idle", decision="IDLE", reason="No running Grid session")
-                    break
+                        _live_engine_mark("GRID", status="idle", decision="IDLE", reason="No running Grid session")
+                        break
             except Exception as exc:
                 _live_engine_mark("GRID", tick=True, status="error", decision="ERROR", reason="Grid worker tick failed", last_error=str(exc)[:1000])
             stop_evt.wait(interval)
     finally:
         _grid_autorun_lease_release(item_id)
-        cur = GRID_AUTORUN.get(item_id)
-        if cur and cur.get("thread") is threading.current_thread():
-            GRID_AUTORUN.pop(item_id, None)
 
 # --- (dedup) removed duplicate route definitions (kept first set) ---
 
@@ -36770,31 +37017,22 @@ def _owner_system_info_wallet() -> str:
         or "0x150270ac191ba7caee8f098add651fa9db38b028"
     )
 
-def _request_bearer_wallet() -> str:
-    auth = str(request.headers.get("Authorization") or "").strip()
-    if not auth.lower().startswith("bearer "):
-        return ""
-    token = auth.split(None, 1)[1].strip() if " " in auth else ""
-    return _norm_addr(_try_extract_wallet_from_jwt(token) or "")
-
 def _require_owner_system_info():
     owner = _owner_system_info_wallet()
-    requested = _norm_addr(
-        request.args.get("wallet")
-        or request.args.get("wallet_address")
-        or request.headers.get("X-Wallet-Address")
-        or ""
-    )
-    # ENGINE-142 regression fix:
-    # The current frontend identifies the owner through the connected wallet
-    # parameter/header and does not yet send a verified Privy bearer token.
-    # Restore the previously working wallet-owner check so System Info loads
-    # again. A verified Privy token flow can replace this once frontend and
-    # backend are upgraded together.
-    if not owner or not requested or requested != owner:
+    try:
+        verified = _norm_addr(_capital_route_verified_wallet() or "")
+    except Exception:
+        verified = ""
+    if not verified or not _looks_like_evm_addr(verified):
+        return None, (jsonify({"status": "error", "error": "authentication_required", "ts": now_ts()}), 401)
+    selectors = [request.headers.get("X-Wallet-Address")]
+    for key in ("wallet", "wallet_address"):
+        selectors.extend(request.args.getlist(key))
+    if not owner or verified != owner or any(
+        value is not None and _norm_addr(value) != owner for value in selectors
+    ):
         return None, (jsonify({"status": "error", "error": "owner_only", "ts": now_ts()}), 403)
     return owner, None
-
 
 
 # ENGINE-217: CoreVault V5 Native Final primary session-based live-execution model.
@@ -38095,6 +38333,11 @@ def _nt574_trade_claim(operation_id, attempt, key, body):
                 "privy_idempotency_key=?, updated_ts=?, expires_ts=?, error_text='trade_broadcast_unconfirmed' "
                 "WHERE operation_id=? AND attempt=? AND status='RESERVED' AND expires_ts>? "
                 "AND op_type IN ('ENTRY','EXIT') AND COALESCE(tx_hash,'')='' "
+                "AND (op_type<>'ENTRY' OR NOT EXISTS (SELECT 1 FROM nexus_live_stop_intents AS stop "
+                "WHERE stop.wallet_address=nexus_live_operations.wallet_address "
+                "AND stop.chain_id=nexus_live_operations.chain_id "
+                "AND stop.vault_address=nexus_live_operations.vault_address "
+                "AND stop.onchain_session_id=nexus_live_operations.onchain_session_id)) "
                 "AND NOT EXISTS (SELECT 1 FROM nexus_live_operations AS other "
                 "WHERE other.operation_id<>nexus_live_operations.operation_id "
                 "AND other.wallet_address=nexus_live_operations.wallet_address "
@@ -39211,28 +39454,7 @@ def _nkr_session_trade_events(chain_id: int, vault: str, session_id: int) -> lis
     request_errors = []
     successful_ranges = 0
 
-    stage_text = f"DISCOVERING_OPEN_ASSET range={start_block}-{latest}"
-    _live_engine_mark(
-        "NKR", status="closing", decision="DISCOVERING_OPEN_ASSET",
-        gate_status="EXIT_PENDING",
-        reason=f"Reading TradeExecuted events for session {sid} from block {start_block} to {latest}",
-        pending_tx="", last_error="",
-    )
-    try:
-        con = _db()
-        try:
-            with DB_WRITE_LOCK:
-                con.execute(
-                    "UPDATE nexus_live_core_vault_sessions SET status='CLOSING', updated_ts=?, last_error=? "
-                    "WHERE chain_id=? AND lower(vault_address)=? AND onchain_session_id=?",
-                    (int(time.time()), stage_text, cid, va.lower(), str(sid)),
-                )
-                con.commit()
-        finally:
-            con.close()
-    except Exception:
-        pass
-
+    # Shared by diagnostics and recovery. Only the exit controller owns lifecycle transitions.
     def fetch_range(lo: int, hi: int, depth: int = 0):
         nonlocal successful_ranges
         last_exc = None
@@ -39281,12 +39503,6 @@ def _nkr_session_trade_events(chain_id: int, vault: str, session_id: int) -> lis
                 f"cursor={cursor}:range={start_block}-{latest}:deadline={scan_deadline_sec}s"
             )
         hi = min(latest, cursor + base_chunk - 1)
-        _live_engine_mark(
-            "NKR", status="closing", decision="DISCOVERING_OPEN_ASSET",
-            gate_status="EXIT_PENDING",
-            reason=f"Scanning TradeExecuted blocks {cursor}-{hi} for session {sid}",
-            pending_tx="",
-        )
         logs = fetch_range(cursor, hi)
         for log in logs:
             topics = list((log or {}).get("topics") or [])
@@ -42802,7 +43018,7 @@ def _nkr_get_wallet_bundle(wa: str) -> dict:
 
 @app.route("/api/nkr/state", methods=["GET", "POST"])
 def api_nkr_state():
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     if request.method == "POST":
@@ -42843,7 +43059,7 @@ def api_nkr_state():
 @app.route("/api/nkr/bridge/plan", methods=["GET"])
 def api_nkr_bridge_plan():
     """NKR internal USDC bridge: free capital by chain + planned bridge jobs."""
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     free = _nkr_usdc_free_by_chain(wa)
@@ -47370,55 +47586,39 @@ def _live_clear_entry_blockers_for_session(wallet: str, row: dict, reason: str =
     try:
         with DB_WRITE_LOCK:
             conn.execute("DELETE FROM nexus_nkr_entry_guards WHERE guard_key=?", (str(ident.get("identityKey") or ""),))
-            conn.execute("UPDATE nexus_live_operations SET status='ABORTED', updated_ts=?, completed_ts=?, error_text=? WHERE op_type='ENTRY' AND lower(wallet_address)=? AND chain_id=? AND lower(vault_address)=? AND onchain_session_id=? AND status IN ('RESERVED','SUBMITTING','CONFIRMING','RECOVERING') AND COALESCE(privy_idempotency_key,'') NOT LIKE 'nt574-%'", (nowi,nowi,str(reason)[:900],str(ident.get("walletAddress") or "").lower(),int(ident.get("chainId") or 0),str(ident.get("vaultAddress") or "").lower(),str(ident.get("onchainSessionId") or "")))
+            conn.execute("UPDATE nexus_live_operations SET status='ABORTED', updated_ts=?, completed_ts=?, error_text=? WHERE op_type='ENTRY' AND lower(wallet_address)=? AND chain_id=? AND lower(vault_address)=? AND onchain_session_id=? AND status='RESERVED' AND COALESCE(tx_hash,'')='' AND COALESCE(privy_idempotency_key,'')='' AND COALESCE(request_body_hash,'')=''", (nowi,nowi,str(reason)[:900],str(ident.get("walletAddress") or "").lower(),int(ident.get("chainId") or 0),str(ident.get("vaultAddress") or "").lower(),str(ident.get("onchainSessionId") or "")))
             conn.commit()
     finally: conn.close()
 
 def _nkr_entry_guard_force_clear_stale(wallet: str, live_row: dict, max_age_sec: int = 15) -> None:
-    """ENGINE-418: hard-clear stuck ENTRY_INFLIGHT when no on-chain position is open.
-
-    Deletes the local guard immediately and aborts durable ENTRY rows that never
-    got a real tx_hash — including false SUCCEEDED / RECOVERING locks that left
-    the session blocked with Position WAITING forever.
-    """
-    key = _nkr_entry_guard_key(wallet, live_row)
+    """Release only expired, never-submitted ENTRY reservations for this session."""
+    identity = _nkr_session_identity(wallet=wallet, live_row=live_row)
+    if not identity.get("controllable"):
+        return
     nowi = int(time.time())
-    if key:
-        conn = _db()
-        try:
-            with DB_WRITE_LOCK:
-                conn.execute("DELETE FROM nexus_nkr_entry_guards WHERE guard_key=?", (key,))
-                conn.execute("DELETE FROM nexus_nkr_entry_guards WHERE expires_ts<=?", (nowi,))
-                conn.commit()
-        finally:
-            conn.close()
+    cutoff = nowi - max(0, int(max_age_sec))
+    conn = _db()
     try:
-        identity = _nkr_session_identity(wallet=wallet, live_row=live_row)
-        if not identity.get("controllable"):
-            return
-        wa = str(identity.get("wallet") or "").lower()
-        cid = int(identity.get("chainId") or 0)
-        vault = str(identity.get("vault") or "").lower()
-        sid = str(identity.get("onchainSessionId") or "")
-        conn = _db()
-        try:
-            with DB_WRITE_LOCK:
-                # Any ENTRY without a real broadcast tx is safe to abort when flat.
-                conn.execute(
-                    "UPDATE nexus_live_operations SET status='ABORTED', updated_ts=?, "
-                    "error_text='entry_guard_hard_clear_flat_session' "
-                    "WHERE op_type='ENTRY' AND lower(wallet_address)=? AND chain_id=? "
-                    "AND lower(vault_address)=? AND onchain_session_id=? "
-                    "AND (tx_hash IS NULL OR tx_hash='' OR tx_hash='0x' OR length(tx_hash)<10) "
-                    "AND status IN ('RESERVED','SUBMITTING','CONFIRMING','RECOVERING','SUCCEEDED') "
-                    "AND COALESCE(privy_idempotency_key,'') NOT LIKE 'nt574-%'",
-                    (nowi, wa, cid, vault, sid),
-                )
-                conn.commit()
-        finally:
-            conn.close()
-    except Exception:
-        pass
+        with DB_WRITE_LOCK:
+            conn.execute(
+                "UPDATE nexus_live_operations SET status='ABORTED', updated_ts=?, "
+                "completed_ts=?, error_text='expired_unsubmitted_entry' "
+                "WHERE op_type='ENTRY' AND lower(wallet_address)=? AND chain_id=? "
+                "AND lower(vault_address)=? AND onchain_session_id=? "
+                "AND status='RESERVED' AND expires_ts<=? AND updated_ts<=? "
+                "AND COALESCE(tx_hash,'')='' AND COALESCE(privy_idempotency_key,'')='' "
+                "AND COALESCE(request_body_hash,'')=''",
+                (nowi, nowi, identity["walletAddress"].lower(), identity["chainId"],
+                 identity["vaultAddress"].lower(), identity["onchainSessionId"], nowi, cutoff),
+            )
+            conn.execute(
+                "DELETE FROM nexus_nkr_entry_guards WHERE guard_key=? "
+                "AND expires_ts<=? AND acquired_ts<=?",
+                (identity["identityKey"], nowi, cutoff),
+            )
+            conn.commit()
+    finally:
+        conn.close()
 
 
 # ENGINE-409: durable NKR session-position lock. The old one-position protection was
@@ -48710,6 +48910,7 @@ def _nkr_live_execute_portfolio(wallet: str, live_row: dict, market_rows: list[d
                         _nkr_entry_guard_hold(wallet, live_row, hold_sec=_NKR_LIVE_ENTRY_DUP_HOLD_SEC, state="ENTRY_RESULT_UNCERTAIN")
                 except Exception:
                     pass
+            _history_worker_issue(wallet, engine_name or "NKR", chain_key, sid, sym, action, err)
             # ENGINE-420: any pre-submit / quote / preflight failure skips to the next
             # ranked candidate (DOGE, BNB, …) instead of hard-stopping the whole tick.
             skip_next = (
@@ -48745,6 +48946,9 @@ def _nkr_live_execute_portfolio(wallet: str, live_row: dict, market_rows: list[d
                 wallet, engine_name or "NKR", ev_type,
                 asset=sym, chain=chain_key, action=action, side=action,
                 priceUsd=px, amountUsd=abs(float(delta or 0)), budgetUsd=abs(float(delta or 0)),
+                estimatedGrossUsd=(metrics.get(sym) or {}).get("grossUsd") if ev_type == "EXIT" else None,
+                estimatedExitCostsUsd=(metrics.get(sym) or {}).get("exitCostsUsd") if ev_type == "EXIT" else None,
+                estimatedNetUsd=(metrics.get(sym) or {}).get("netUsd") if ev_type == "EXIT" else None,
                 reason=reason, detail=execution.get("detail") or "",
                 txHash=(result or {}).get("txHash") or (result or {}).get("tx_hash") or (result or {}).get("hash") or "",
                 sessionId=sid, onchainSessionId=sid,
@@ -49024,7 +49228,7 @@ def _core_finalize_closing_session_async(wallet: str, row: dict) -> bool:
                 reason=f"{eng} CoreVault session {key[2]} is CLOSING; completing exit/finalize",
                 pending_tx="submitting", last_error="",
             )
-            result = _finalize_one_live_session(wallet, eng, dict(row))
+            result = _finalize_one_live_session(wallet, eng, dict(row), allow_early_nkr_stop=_live_has_stop_intent(wallet, row, eng))
             if eng == "NKR":
                 _nkr_set_exact_local_session_state(
                     wallet, key[0], key[2], "FINALIZED",
@@ -49078,6 +49282,17 @@ def _nkr_finalize_closing_session_async(wallet: str, row: dict) -> bool:
 
 
 
+def _lifecycle_receipt_matches(receipt, tx_hash, expected_status):
+    try:
+        txh = str(tx_hash or "").lower()
+        return (isinstance(receipt, dict) and re.fullmatch(r"0x[0-9a-f]{64}", txh) is not None
+                and str(receipt.get("transactionHash") or "").lower() == txh
+                and receipt.get("status") is not None
+                and int(str(receipt["status"]), 16) == expected_status)
+    except (TypeError, ValueError):
+        return False
+
+
 def _live_ops_reconcile_confirming(limit: int = 40) -> dict:
     """ENGINE-370: finish CONFIRMING/RECOVERING ops by receipt (Privy timeout recovery).
 
@@ -49088,6 +49303,15 @@ def _live_ops_reconcile_confirming(limit: int = 40) -> dict:
     out = {"checked": 0, "succeeded": 0, "failed": 0, "pending": 0, "errors": []}
     conn = _db()
     try:
+        with DB_WRITE_LOCK:
+            nowi = int(time.time())
+            conn.execute(
+                "UPDATE nexus_live_operations SET status='RECOVERING', updated_ts=?, "
+                "error_text='lifecycle_broadcast_unconfirmed' "
+                "WHERE op_type IN ('START_CLOSING','FINALIZE') AND status IN ('SUBMITTING','CONFIRMING') "
+                "AND expires_ts<=?", (nowi, nowi),
+            )
+            conn.commit()
         rows = conn.execute(
             "SELECT * FROM nexus_live_operations "
             "WHERE status IN ('CONFIRMING','RECOVERING') AND tx_hash IS NOT NULL AND length(tx_hash)>=10 "
@@ -49112,6 +49336,23 @@ def _live_ops_reconcile_confirming(limit: int = 40) -> dict:
         except Exception as exc:
             out["pending"] += 1
             out["errors"].append(f"{oid}:rpc:{str(exc)[:80]}")
+            continue
+        if str(row.get("op_type") or "").upper() in {"START_CLOSING", "FINALIZE"}:
+            if not (_lifecycle_receipt_matches(receipt, txh, 0) or _lifecycle_receipt_matches(receipt, txh, 1)):
+                # Rotate unresolved rows to avoid starving later receipt checks.
+                _live_op_update(oid, "RECOVERING", expected_attempt=int(row.get("attempt") or 1),
+                                expected_status=row.get("status"))
+                out["pending"] += 1
+                continue
+            succeeded = _lifecycle_receipt_matches(receipt, txh, 1)
+            try:
+                changed = _live_op_update(oid, "SUCCEEDED" if succeeded else "FAILED", tx_hash=txh,
+                    error_text="" if succeeded else "lifecycle_receipt_reverted:" + txh,
+                    expected_attempt=int(row.get("attempt") or 1), expected_status=row.get("status"))
+                if changed:
+                    out["succeeded" if succeeded else "failed"] += 1
+            except Exception:
+                out["errors"].append(f"{oid}:lifecycle_receipt_update_failed")
             continue
         if not receipt:
             # ENGINE-401: a stored hash is not proof that the transaction was ever
@@ -49338,6 +49579,8 @@ def _nkr_live_worker_cycle() -> None:
                 # session out of the worker or make System Info report the wrong lifecycle.
                 _status_map = {1: "ACTIVE", 2: "PAUSED", 3: "CLOSING", 4: "FINALIZED"}
                 _chain_status = _status_map.get(_onchain_status)
+                if _onchain_status in (1, 2) and _live_has_stop_intent(wallet, _row, worker_engine):
+                    _chain_status = "CLOSING"
                 if _chain_status:
                     _local_status = str((_row or {}).get("status") or "").upper()
                     _row["status"] = _chain_status
@@ -49354,7 +49597,7 @@ def _nkr_live_worker_cycle() -> None:
                         finally:
                             conn.close()
 
-                if _onchain_status == 3:
+                if _chain_status == "CLOSING":
                     closing_rows.append(dict(_row))
                 elif _onchain_status == 4:
                     if worker_engine == "NKR":
@@ -49372,6 +49615,7 @@ def _nkr_live_worker_cycle() -> None:
             r for r in wallet_rows
             if str(r.get("status") or "").upper() in {"ACTIVE", "ERROR"}
             and _nkr_closing_finalize_key(r) not in closing_keys
+            and not _live_has_stop_intent(wallet, r, worker_engine)
         ]
         # Extra guard: NKR presentation-layer user pause (even if registry lag).
         # TRADER pause/state is owned by its own queue + exact CoreVault row.
@@ -49988,7 +50232,33 @@ def _nkr_live_worker_cycle() -> None:
             )
 
 
+_NKR_WORKER_LEADER_PID = None
+
+
 def _nkr_live_worker_loop() -> None:
+    """Only the process holding the shared disk lock may run trading cycles."""
+    global _NKR_WORKER_LEADER_PID, _NKR_LIVE_WORKER_LAST_STAGE
+    while True:
+        try:
+            guard = _process_lock(DB_PATH + ".nkr-trader.lock")
+        except OSError as exc:
+            print("[WARN] worker coordination unavailable:", type(exc).__name__)
+            _NKR_LIVE_WORKER_LAST_STAGE = "coordination_unavailable"
+            time.sleep(5)
+            continue
+        if guard is None:
+            _NKR_LIVE_WORKER_LAST_STAGE = "standby"
+            time.sleep(2)
+            continue
+        with guard:
+            _NKR_WORKER_LEADER_PID = os.getpid()
+            try:
+                return _nkr_live_leader_loop()
+            finally:
+                _NKR_WORKER_LEADER_PID = None
+
+
+def _nkr_live_leader_loop() -> None:
     """Permanent in-process NKR loop with independent heartbeat diagnostics.
 
     Heartbeat and cycle timestamps are deliberately separate from session timestamps
@@ -50069,7 +50339,7 @@ def _nkr_live_health_heartbeat_loop() -> None:
     while True:
         try:
             worker = _NKR_LIVE_WORKER_THREAD
-            if worker is not None and worker.is_alive():
+            if _NKR_WORKER_LEADER_PID == os.getpid() and worker is not None and worker.is_alive():
                 nowi = int(time.time())
                 _NKR_LIVE_WORKER_LAST_HEARTBEAT = nowi
                 stage = str(_NKR_LIVE_WORKER_LAST_STAGE or "running")
@@ -50124,19 +50394,7 @@ def _ensure_nkr_live_worker_started() -> None:
         _NKR_LIVE_WORKER_THREAD = thread
         _NKR_LIVE_WORKER_STARTED = True
         _ensure_nkr_live_health_heartbeat_started()
-        # ENGINE-455/459: publish startup immediately. This is diagnostics-only and makes
-        # liveness visible across Gunicorn workers before the first full market cycle ends.
-        try:
-            _now = int(time.time())
-            _startup_meta = dict(
-                worker_heartbeat_ts=_now, worker_thread_name=thread.name,
-                worker_last_stage="thread_started", worker_loop_count=_NKR_LIVE_WORKER_LOOP_COUNT,
-                worker_process_pid=os.getpid(),
-            )
-            _live_engine_mark("NKR", **_startup_meta)
-            _live_engine_mark("TRADER", **_startup_meta)
-        except Exception:
-            pass
+        # The elected worker publishes its own heartbeat when the first cycle starts.
 
 
 def _nkr_session_matches_control_target(sess: dict, target_id: str, target_chain: str = "") -> bool:
@@ -50198,7 +50456,7 @@ def _nkr_session_matches_control_target(sess: dict, target_id: str, target_chain
 
 @app.route("/api/nkr/control", methods=["POST"])
 def api_nkr_control():
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     body = request.get_json(silent=True) or {}
@@ -50464,7 +50722,7 @@ def api_nkr_mode_update():
     Also persists the mode into user app-state UI so the live Strategist worker
     reads the same rules on the next tick (entry score, reserve, release bands).
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     body = request.get_json(silent=True) or {}
@@ -50604,7 +50862,7 @@ def api_nkr_capital_topup():
     - Updates only that session's local budget; reads on-chain sessionOf for confirmation snapshot
     - Works for NKR and Trader
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     body = request.get_json(silent=True) or {}
@@ -50878,7 +51136,7 @@ def api_nexus_panic_protect():
     Future live mode: this is the single guard point where the executor must prefer safe exit/sell-to-stable
     over continuing strategies. This endpoint never requires private keys and never sends txs in this backend.
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     nowi = _nkr_now_ms()
@@ -53046,7 +53304,7 @@ def api_nkr_executor_tick():
     This keeps NKR behavior out of UI-only state and aligns it with Trader-style
     backend session processing.
     """
-    wa = _require_auth() or _pick_wallet_from_request()
+    wa = _session_identity()
     if not wa:
         return err("wallet required", 401)
     body = request.get_json(silent=True) or {}
@@ -53156,11 +53414,40 @@ def _engine_history_init():
                     UNIQUE(wallet_address, engine, event_key)
                 )
             """)
+            conn.execute("""CREATE TABLE IF NOT EXISTS nexus_exit_results(
+                wallet TEXT NOT NULL,engine TEXT NOT NULL,chain_id INTEGER NOT NULL,tx TEXT NOT NULL,
+                result_json TEXT NOT NULL, PRIMARY KEY(wallet,engine,chain_id,tx))""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_engine_history_wallet_engine_ts ON nexus_engine_event_history(wallet_address, engine, event_ts DESC)")
             conn.commit()
         finally:
             conn.close()
 
+
+
+def _history_worker_issue(wallet, engine, chain, sid, asset, action, error, order_id=""):
+    """Bound repeated diagnostics, without storing raw provider messages."""
+    try:
+        import hashlib
+        msg = str(error or "").lower()
+        category = "RESULT_UNCERTAIN"
+        for label, markers in (
+            ("REVERTED", ("transaction_reverted", "receipt_status_0", "receipt status 0")),
+            ("QUOTE_ERROR", ("quoter_", "quote_amount", "quote_min_out")),
+            ("PREFLIGHT_ERROR", ("preflight_failed", "not_enabled", "selector_not_allowed", "invalid_live_trade_addresses")),
+            ("POLICY_BLOCKED", ("goplus", "honeypot", "owner_approval", "blocked by")),
+            ("CONFIG_ERROR", ("chain_cfg_failed", "settlement_unresolved", "router_config_decode")),
+        ):
+            if any(x in msg for x in markers):
+                category = label
+                break
+        key = hashlib.sha256(json.dumps([str(x) for x in (
+            chain, sid, asset, action, order_id, category, int(time.time()) // 300
+        )]).encode()).hexdigest()
+        return _engine_history_record(wallet, engine, "EXECUTION_ERROR",
+            eventKey="WORKER_ERROR:" + key, chain=chain, sessionId=sid, slotId=order_id,
+            asset=asset, action=action, reason=category, workerDiagnostic=True)
+    except Exception:
+        return False
 
 
 def _engine_history_record(wallet, engine, event_type, **fields):
@@ -53210,7 +53497,11 @@ def _engine_history_record(wallet, engine, event_type, **fields):
         "reason": str(fields.get("reason") or fields.get("detail") or "")[:400],
         "txHash": tx,
         "sessionId": sid,
-        "source": "RECORDED_TX" if re.fullmatch(r"0x[0-9a-fA-F]{64}", tx) else "SESSION_STATE",
+        "slotId": str(fields.get("slotId") or ""),
+        "estimatedGrossUsd": measured("estimatedGrossUsd"),
+        "estimatedExitCostsUsd": measured("estimatedExitCostsUsd"),
+        "estimatedNetUsd": measured("estimatedNetUsd"),
+        "source": "WORKER_DIAGNOSTIC" if fields.get("workerDiagnostic") else "RECORDED_TX" if re.fullmatch(r"0x[0-9a-fA-F]{64}", tx) else "SESSION_STATE",
         "onchainConfirmed": False,  # A stored tx hash is not a receipt.
         "date": time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(now_i)),
     }
@@ -53251,6 +53542,147 @@ def _engine_history_normalize_engine(value):
     return v if v in ("GRID", "NKR", "TRADER") else ""
 
 
+def _history_swap_basis(logs, vault, sid, tx, stable, asset, decimals):
+    """Weighted average in settlement-token units. Never infer USD fees."""
+    from fractions import Fraction
+    from decimal import Decimal, localcontext
+    if not isinstance(logs, list) or not logs or len(logs) >= 1000 or asset == stable:
+        return None
+    quantity, basis, seen, result = 0, Fraction(0), set(), None
+    def units(value):
+        with localcontext() as ctx:
+            ctx.prec = 80
+            return format(Decimal(value.numerator) / Decimal(value.denominator) / (10 ** decimals), "f")
+    def order(log):
+        return int(log["blockNumber"], 16), int(log["logIndex"], 16)
+    for log in sorted(logs, key=order):
+        pos = order(log)
+        topics = log["topics"]
+        if (log.get("removed") or pos in seen or log["address"].lower() != vault
+                or topics[0].lower() != _NKR_TRADE_EXECUTED_TOPIC.lower() or int(topics[1], 16) != sid):
+            return None
+        seen.add(pos)
+        data = log["data"].removeprefix("0x")
+        if len(topics) != 4 or len(data) < 192:
+            return None
+        token_in, token_out = "0x" + topics[3][-40:].lower(), "0x" + data[24:64].lower()
+        if asset not in (token_in, token_out):
+            continue
+        amount_in, amount_out = int(data[64:128],16), int(data[128:192],16)
+        if min(amount_in, amount_out) <= 0:
+            return None
+        if (token_in, token_out) == (stable, asset):
+            quantity += amount_out
+            basis += amount_in
+        elif (token_in, token_out) == (asset, stable) and quantity >= amount_in:
+            cost = basis * amount_in / quantity
+            quantity -= amount_in
+            basis -= cost
+            if log["transactionHash"].lower() == tx:
+                if result is not None:
+                    return None
+                result = dict(proceeds=units(Fraction(amount_out)), costBasis=units(cost),
+                              difference=units(amount_out - cost), method="WEIGHTED_AVERAGE")
+        else:
+            return None
+    return result
+
+
+def _history_check_exit(wallet, engine, cid, tx, item, deadline=None):
+    # Use only the authenticated wallet's registered operation and session.
+    conn = _db()
+    try:
+        rows = conn.execute("""
+            SELECT DISTINCT lower(s.vault_address),s.onchain_session_id,s.tx_hash
+            FROM nexus_live_core_vault_sessions s JOIN nexus_live_operations o
+            ON lower(o.wallet_address)=lower(s.wallet_address) AND o.chain_id=s.chain_id
+            AND lower(o.vault_address)=lower(s.vault_address) AND o.onchain_session_id=s.onchain_session_id
+            WHERE lower(s.wallet_address)=? AND upper(s.engine)=? AND s.chain_id=?
+            AND lower(o.tx_hash)=? AND upper(o.op_type) IN ('EXIT','CLOSE') LIMIT 2
+        """, (wallet.lower(),engine,cid,tx)).fetchall()
+    finally:
+        conn.close()
+    if len(rows) != 1:
+        return None
+    vault, sid, creation = rows[0]
+    sid = int(sid)
+    if not re.fullmatch(r"0x[a-fA-F0-9]{64}", str(creation or "")):
+        return None
+    trades = [t for t in item.get("tradeExecutedRaw", []) if t.get("vault") == vault and t["sessionId"] == str(sid)]
+    if len(trades) != 1:
+        return None
+    stable, asset = trades[0]["tokenOut"], trades[0]["tokenIn"]
+    symbol = next((name for name, table in (("USDC",_USDC_BY_CHAIN),("USDT",_USDT_BY_CHAIN))
+                   if str(table.get(cid) or "").lower() == stable), None)
+    if not symbol:
+        return None
+    receipt = _rpc_call(cid,"eth_getTransactionReceipt",[creation])
+    if not receipt or int(receipt["status"],16) != 1 or receipt["transactionHash"].lower() != creation.lower():
+        return None
+    start, end = int(receipt["blockNumber"],16), item["blockNumber"]
+    if not 0 <= end - start < 16000:
+        return None
+    logs = []
+    for lo in range(start,end+1,2000):
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        hi = min(end,lo+1999)
+        part = _rpc_call(cid,"eth_getLogs",[dict(address=vault, fromBlock=hex(lo), toBlock=hex(hi),
+            topics=[_NKR_TRADE_EXECUTED_TOPIC, "0x"+format(sid,"064x")])])
+        if not isinstance(part,list) or len(part) >= 1000:
+            return None
+        if any(not lo <= int(entry["blockNumber"],16) <= hi for entry in part):
+            return None
+        logs.extend(part)
+    matches = [entry for entry in logs if entry["transactionHash"].lower() == tx]
+    if len(matches) != 1 or int(matches[0]["blockNumber"],16) != end:
+        return None
+    actual = matches[0]
+    data = actual["data"].removeprefix("0x")
+    if ("0x"+actual["topics"][3][-40:].lower() != asset or "0x"+data[24:64].lower() != stable
+            or str(int(data[64:128],16)) != trades[0]["amountInRaw"]
+            or str(int(data[128:192],16)) != trades[0]["amountOutRaw"]
+            or (item.get("receiptBlockHash") and actual.get("blockHash") != item["receiptBlockHash"])):
+        return None
+    result = _history_swap_basis(logs,vault,sid,tx,stable,asset,_nexus_wallet_swap_decimals(cid,stable))
+    if result:
+        result.update(currency=symbol, vault=vault, sessionId=str(sid), creationTx=creation.lower(),
+                      blockNumber=end, blockHash=item.get("receiptBlockHash"), checkedAt=int(time.time()))
+    return result
+
+
+def _history_saved_results(wallet, engine, changes=None):
+    # One row per registered exit. No client payload is ever used as a cached result.
+    conn = _db()
+    try:
+        if changes is not None:
+            with DB_WRITE_LOCK:
+                for (cid,tx), result in changes.items():
+                    key = (wallet.lower(),engine,cid,tx.lower())
+                    if result is None:
+                        conn.execute("DELETE FROM nexus_exit_results WHERE wallet=? AND engine=? AND chain_id=? AND tx=?",key)
+                    elif re.fullmatch(r"0x[0-9a-fA-F]{64}",str(result.get("blockHash") or "")):
+                        conn.execute("""INSERT INTO nexus_exit_results(wallet,engine,chain_id,tx,result_json)
+                            VALUES(?,?,?,?,?) ON CONFLICT(wallet,engine,chain_id,tx)
+                            DO UPDATE SET result_json=excluded.result_json""",key+(json.dumps(result),))
+                conn.commit()
+            return {}
+        rows = conn.execute("""SELECT r.chain_id,r.tx,r.result_json FROM nexus_exit_results r
+            JOIN nexus_live_core_vault_sessions s ON s.chain_id=r.chain_id AND lower(s.wallet_address)=r.wallet
+            AND upper(s.engine)=r.engine AND lower(s.vault_address)=json_extract(r.result_json,'$.vault')
+            AND s.onchain_session_id=json_extract(r.result_json,'$.sessionId')
+            AND lower(s.tx_hash)=json_extract(r.result_json,'$.creationTx')
+            WHERE r.wallet=? AND r.engine=? AND EXISTS (
+                SELECT 1 FROM nexus_live_operations o WHERE o.chain_id=s.chain_id
+                AND lower(o.wallet_address)=r.wallet AND lower(o.vault_address)=lower(s.vault_address)
+                AND o.onchain_session_id=s.onchain_session_id AND lower(o.tx_hash)=r.tx
+                AND upper(o.op_type) IN ('EXIT','CLOSE') AND upper(o.status) NOT IN ('FAILED','REVERTED','REJECTED','BLOCKED','ERROR'))
+            ORDER BY r.rowid DESC LIMIT 5000""",(wallet.lower(),engine)).fetchall()
+        return {(int(row[0]),row[1]):json.loads(row[2]) for row in rows}
+    finally:
+        conn.close()
+
+
 @app.route("/api/nexus/engine-history", methods=["GET"])
 def api_nexus_engine_history_get():
     wa, error_response = _nexus_wallet_from_request()
@@ -53279,6 +53711,11 @@ def api_nexus_engine_history_get():
         payload.setdefault("eventKey", row["event_key"])
         payload.setdefault("eventType", row["event_type"])
         payload["ts"] = _nexus_history_epoch_seconds(row["event_ts"] or payload.get("ts"), 0)
+        payload.pop("swapAccounting", None)
+        if payload.get("source") == "CLIENT_SESSION_STATE":
+            for field in ("receiptStatus","tradeExecutedRaw","gasUsedNative","blockNumber","metricsVerified"):
+                payload.pop(field, None)
+            payload["onchainConfirmed"] = False
         payload.pop("date", None)  # Broken legacy YYYY values must never override the real epoch.
         payload.setdefault("source", "RECORDED_TX" if re.fullmatch(r"0x[0-9a-fA-F]{64}", str(payload.get("txHash") or "")) else "SESSION_STATE")
         payload.setdefault("onchainConfirmed", False)
@@ -53295,12 +53732,12 @@ def api_nexus_engine_history_get():
             has_ops = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nexus_live_operations'").fetchone()
             if has_ops:
                 operations = conn.execute(
-                    "SELECT o.op_type,o.status,o.tx_hash,o.updated_ts,o.chain_id,o.onchain_session_id,o.token_address "
+                    "SELECT o.operation_id,o.op_type,o.status,o.tx_hash,o.updated_ts,o.chain_id,o.onchain_session_id,o.token_address "
                     "FROM nexus_live_operations o JOIN nexus_live_core_vault_sessions s "
                     "ON lower(o.wallet_address)=lower(s.wallet_address) AND o.chain_id=s.chain_id "
                     "AND lower(o.vault_address)=lower(s.vault_address) AND o.onchain_session_id=s.onchain_session_id "
                     "WHERE lower(o.wallet_address)=? AND upper(s.engine)=? "
-                    "AND length(o.tx_hash)=66 ORDER BY o.updated_ts DESC LIMIT 300",
+                    "AND (length(o.tx_hash)=66 OR upper(o.status) IN ('FAILED','ERROR','REVERTED','REJECTED','BLOCKED')) ORDER BY o.updated_ts DESC LIMIT 300",
                     (_norm_addr(wa).lower(), engine),
                 ).fetchall()
             else:
@@ -53309,9 +53746,26 @@ def api_nexus_engine_history_get():
             conn.close()
         known = {(str(e.get('chain') or '').upper(), str(e.get('txHash') or '').lower())
                  for e in events if e.get('txHash')}
+        seen_errors = set()
         for op in operations:
             tx = str(op['tx_hash'] or '')
             chain = {1:'ETH',56:'BNB',137:'POL'}.get(int(op['chain_id'] or 0), str(op['chain_id'] or ''))
+            op_status = str(op['status'] or '').upper()
+            if op_status in ('FAILED','ERROR','REVERTED','REJECTED','BLOCKED'):
+                if not re.fullmatch(r'0x[0-9a-fA-F]{64}', tx):
+                    import hashlib
+                    op_key = "OP_ERROR:" + hashlib.sha256(str(op["operation_id"]).encode()).hexdigest()
+                    if op_key not in seen_errors:
+                        seen_errors.add(op_key)
+                        events.append(dict(eventKey=op_key, eventType="EXECUTION_ERROR", status=op_status,
+                            source="OPERATION_LOG", onchainConfirmed=False, txHash="", chain=chain,
+                            sessionId=str(op["onchain_session_id"] or ""), ts=_nexus_history_epoch_seconds(op["updated_ts"]),
+                            action=str(op["op_type"] or ""), reason="Operation " + op_status))
+                    continue
+                if (chain, tx.lower()) in known:
+                    for item in events:
+                        if (str(item.get("chain") or "").upper(), str(item.get("txHash") or "").lower()) == (chain, tx.lower()):
+                            item["operationStatus"] = op_status
             if (chain, tx.lower()) in known or not re.fullmatch(r'0x[0-9a-fA-F]{64}', tx):
                 continue
             typ = str(op['op_type'] or '').upper()
@@ -53319,7 +53773,7 @@ def api_nexus_engine_history_get():
                       'START_CLOSING':'SESSION_CLOSING', 'CLOSE':'EXIT'}.get(typ, 'ONCHAIN_OPERATION')
             if typ not in ('ENTRY','EXIT','CLOSE','FINALIZE','START_CLOSING'):
                 continue
-            events.append({'eventKey':f'CHAIN:{chain}:{tx.lower()}', 'eventType':mapped, 'status':mapped,
+            events.append({'eventKey':f'CHAIN:{chain}:{tx.lower()}', 'eventType':mapped, 'status':mapped, 'operationStatus':str(op['status'] or '').upper(),
                 'source':'RECORDED_TX', 'onchainConfirmed':False,
                 'ts':_nexus_history_epoch_seconds(op['updated_ts']), 'chain':chain,
                 'asset':'', 'side':mapped, 'txHash':tx,
@@ -53330,16 +53784,27 @@ def api_nexus_engine_history_get():
         pass  # Legacy history remains readable even if operation tables are absent.
     events.sort(key=lambda x: int(x.get('ts') or 0), reverse=True)
     events = events[:limit]
-    # BUILD572: opt-in, read-only, bounded receipt verification. No RPC calls
+    cache_status = "ok"
+    try:
+        saved = _history_saved_results(wa,engine)
+    except Exception:
+        saved = {}
+        cache_status = "read_unavailable"
+    changes = {}
+    def result_key(event):
+        return (_nkr_chain_id_from_key(event.get("chain")),str(event.get("txHash") or "").lower())
+    # Bounded verification is opt-in. No RPC calls
     # on periodic history polling. Preserve unverified state on RPC errors.
     if str(request.args.get("verify") or "") == "1":
+        basis_checked = 0
+        deadline = time.monotonic() + 10
         verified_count = 0
         seen_tx = set()
-        for item in events:
-            if verified_count >= 8:
+        for item in sorted(events,key=lambda e: result_key(e) in saved):
+            if verified_count >= 8 or time.monotonic() >= deadline:
                 break
             tx = str(item.get("txHash") or "")
-            cid = {"ETH":1,"BNB":56,"POL":137}.get(str(item.get("chain") or "").upper())
+            cid = _nkr_chain_id_from_key(item.get("chain"))
             if not cid or not re.fullmatch(r"0x[0-9a-fA-F]{64}",tx) or (cid,tx.lower()) in seen_tx:
                 continue
             seen_tx.add((cid,tx.lower()))
@@ -53349,14 +53814,22 @@ def api_nexus_engine_history_get():
                 if not isinstance(receipt,dict):
                     item["receiptStatus"] = "PENDING_OR_UNAVAILABLE"
                     continue
-                status = int(str(receipt.get("status") or "0x0"),16)
+                if str(receipt.get("transactionHash") or "").lower() != tx.lower() or receipt.get("status") is None:
+                    item["receiptStatus"] = "PENDING_OR_UNAVAILABLE"
+                    continue
+                status = int(str(receipt["status"]),16)
+                item["receiptBlockHash"] = receipt.get("blockHash")
+                prior = saved.get((cid,tx.lower()))
+                if prior and (status != 1 or prior.get("blockHash") != receipt.get("blockHash")):
+                    changes[(cid,tx.lower())] = None
                 item["receiptStatus"] = "CONFIRMED" if status == 1 else "FAILED"
                 item["onchainConfirmed"] = status == 1
                 item["blockNumber"] = int(str(receipt.get("blockNumber") or "0x0"),16)
                 gas_units = int(str(receipt.get("gasUsed") or "0x0"),16)
                 price_wei = int(str(receipt.get("effectiveGasPrice") or "0x0"),16)
                 if gas_units and price_wei:
-                    item["gasUsedNative"] = format(gas_units * price_wei / 1e18,".12g")
+                    whole, fraction = divmod(gas_units * price_wei, 10**18)
+                    item["gasUsedNative"] = f"{whole}.{fraction:018d}".rstrip("0").rstrip(".")
                 # Read exact TradeExecuted raw amounts only. These values are
                 # NOT USD and never imply a realized P&L or a valid swap price.
                 trades = []
@@ -53375,7 +53848,7 @@ def api_nexus_engine_history_get():
                             log_sid = int(str(topics[1]),16)
                             if sid.isdigit() and int(sid) != log_sid:
                                 continue
-                            trades.append({"sessionId":str(log_sid),
+                            trades.append({"sessionId":str(log_sid), "vault":str(log.get("address") or "").lower(),
                               "tokenIn":"0x"+str(topics[3])[-40:].lower(),
                               "tokenOut":"0x"+words[:64][-40:].lower(),
                               "amountInRaw":str(int(words[64:128],16)),
@@ -53384,6 +53857,14 @@ def api_nexus_engine_history_get():
                             continue
                 if trades:
                     item["tradeExecutedRaw"] = trades
+                    if basis_checked < 3 and (not prior or (cid,tx.lower()) in changes) and any(str(item.get(k) or "").upper() in ("EXIT","SELL","CLOSE","CLOSED") for k in ("eventType","action","side","status")):
+                        basis_checked += 1
+                        try:
+                            accounting = _history_check_exit(wa,engine,cid,tx.lower(),item,deadline)
+                            if accounting:
+                                changes[(cid,tx.lower())] = accounting
+                        except Exception:
+                            pass
             except Exception:
                 item["receiptStatus"] = "RPC_UNAVAILABLE"
         # Apply the verified fields to duplicate representations of the same tx.
@@ -53394,7 +53875,18 @@ def api_nexus_engine_history_get():
             if other and other is not item:
                 for key in ("receiptStatus","onchainConfirmed","blockNumber","gasUsedNative","tradeExecutedRaw"):
                     if key in other: item[key] = other[key]
-    return jsonify({"status":"ok","wallet":_norm_addr(wa),"engine":engine,"events":events,"count":len(events),
+    if changes:
+        try:
+            _history_saved_results(wa,engine,changes)
+        except Exception:
+            cache_status = "write_failed"
+    for item in (events if saved or changes else []):
+        key = result_key(item)
+        result = changes.get(key,saved.get(key))
+        if result and (not item.get("sessionId") or str(item["sessionId"]) == result["sessionId"]):
+            item["swapAccounting"] = result
+            item["accountingSource"] = "CURRENT_CHECK" if key in changes else "SAVED_CHECK"
+    return jsonify({"status":"ok","accountingStorage":cache_status,"wallet":_norm_addr(wa),"engine":engine,"events":events,"count":len(events),
         "historyScope":"RECORDED_BACKEND_AND_CLIENT_EVENTS_NOT_FULL_CHAIN_INDEX", "ts":now_ts()})
 
 
@@ -53415,6 +53907,8 @@ def api_nexus_engine_history_sync():
     with DB_WRITE_LOCK:
         conn=_db()
         try:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             for raw in incoming:
                 if not isinstance(raw, dict):
                     continue
@@ -53426,10 +53920,37 @@ def api_nexus_engine_history_sync():
                 tx_candidate = str(raw.get("txHash") or raw.get("tx_hash") or "")
                 if not re.fullmatch(r"0x[0-9a-fA-F]{64}", tx_candidate):
                     continue
+                # Keep legacy keys for the same transaction only. Separate repeated
+                # fills and never replace worker data with a browser projection.
+                import hashlib
+                chain_key = str(raw.get("chain") or "").strip().upper()
+                digest = hashlib.sha256(json.dumps([event_key, chain_key, tx_candidate.lower()]).encode()).hexdigest()
+                derived = "CLIENT_TX:" + digest
+                for candidate in (event_key, derived):
+                    existing = conn.execute(
+                        "SELECT payload_json FROM nexus_engine_event_history WHERE wallet_address=? AND engine=? AND event_key=?",
+                        (_norm_addr(wa), engine, candidate)).fetchone()
+                    if existing is None:
+                        event_key = candidate
+                        break
+                    try:
+                        prior = json.loads(existing[0])
+                    except (ValueError, TypeError):
+                        continue
+                    if (isinstance(prior, dict) and prior.get("source") == "CLIENT_SESSION_STATE"
+                            and str(prior.get("txHash") or prior.get("tx_hash") or "").lower() == tx_candidate.lower()
+                            and str(prior.get("chain") or "").strip().upper() == chain_key):
+                        event_key = candidate
+                        break
+                else:
+                    continue
                 event_type=str(raw.get("eventType") or raw.get("event_type") or raw.get("status") or raw.get("action") or "EVENT").strip().upper()[:80]
                 event_ts = _nexus_history_epoch_seconds(
                     raw.get("ts") or raw.get("updatedTs") or raw.get("createdTs"), now_i)
                 payload=dict(raw)
+                payload["txHash"] = tx_candidate
+                for field in ("receiptStatus","metricsVerified","blockNumber","tradeExecutedRaw","gasUsedNative"):
+                    payload.pop(field, None)
                 payload["engine"]=engine
                 payload["eventKey"]=event_key
                 payload["eventType"]=event_type

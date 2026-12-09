@@ -1,0 +1,41 @@
+name: Backend integration smoke
+on:
+  push:
+    branches: ['fix/nexus-verified-wallet-20261207']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  flask:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - name: Full application import and HTTP smoke
+        run: |
+          python - <<'PY'
+          import os, tempfile, socket
+          from unittest.mock import patch
+          with tempfile.TemporaryDirectory() as d:
+              os.environ.clear()
+              os.environ.update(NEXUS_DB_PATH=d+'/nexus.db', NEXUS_GRID_STATE_PATH=d+'/grid.json', NEXUS_AUTONOMOUS_WORKERS='0', BINANCE_PUBLIC_ENABLED='false')
+              def blocked(*args, **kwargs):
+                  raise AssertionError('External network disabled during integration test')
+              with patch.object(socket.socket, 'connect', blocked), patch.object(socket.socket, 'connect_ex', blocked):
+                  import app as backend
+                  client = backend.app.test_client()
+                  assert client.get('/api/healthz').status_code == 200
+                  assert client.get('/api/healthz').get_json()['status'] == 'ok'
+                  assert client.get('/__integration_missing__').status_code == 404
+                  with patch.object(backend, '_capital_route_verified_wallet', return_value=''):
+                      headers={'X-Wallet-Address':'0x'+'a'*40}
+                      assert client.post('/api/grid/stop_all', headers=headers, json={}).status_code == 401
+                      assert client.get('/api/nexus/engine-history?engine=GRID', headers=headers).status_code == 401
+                  print('Full Flask import and HTTP authorization smoke passed')
+          PY
