@@ -7909,6 +7909,58 @@ def _grid_read_snapshot():
     return data
 
 
+from contextlib import contextmanager as _grid_contextmanager
+from functools import wraps as _grid_wraps
+
+_GRID_EXEC_DEPTH = threading.local()
+
+class _GridStateUnavailable(RuntimeError):
+    pass
+
+@_grid_contextmanager
+def _grid_execution_guard():
+    """Serialize execution and mutations across threads AND Gunicorn processes.
+
+    Lock order: execution -> snapshot -> SQLite. Never hold the snapshot
+    file lock while doing network work. Nested route aliases reuse the guard.
+    """
+    global _GRID_LOCAL_BASE, _GRID_DISK_BASE
+    import copy
+    with _GRID_EXEC_LOCK:
+        if getattr(_GRID_EXEC_DEPTH, "active", False):
+            yield
+            return
+        with _process_lock(GRID_STATE_PATH + ".execution.lock", wait=True):
+            try:
+                with _process_lock(GRID_STATE_PATH + ".lock", wait=True):
+                    disk = _grid_read_snapshot()
+                if not disk and any(_GRID_DISK_BASE.get(k) for k in ("GRID_SESSIONS", "GRID_CONFIGS")):
+                    raise ValueError("grid_snapshot_missing")
+                disk = disk or {"GRID_SESSIONS": {}, "GRID_CONFIGS": {}}
+                GRID_SESSIONS.clear()
+                GRID_SESSIONS.update(copy.deepcopy(disk["GRID_SESSIONS"]))
+                GRID_CONFIGS.clear()
+                GRID_CONFIGS.update(copy.deepcopy(disk["GRID_CONFIGS"]))
+                _GRID_LOCAL_BASE = copy.deepcopy(disk)
+                _GRID_DISK_BASE = copy.deepcopy(disk)
+            except Exception as exc:
+                raise _GridStateUnavailable("grid_shared_state_unavailable") from exc
+            _GRID_EXEC_DEPTH.active = True
+            try:
+                yield
+            finally:
+                _GRID_EXEC_DEPTH.active = False
+
+def _grid_serialized_route(view):
+    @_grid_wraps(view)
+    def wrapped(*args, **kwargs):
+        try:
+            with _grid_execution_guard():
+                return view(*args, **kwargs)
+        except _GridStateUnavailable:
+            return err("grid_shared_state_unavailable", 503)
+    return wrapped
+
 def _grid_state_load() -> dict:
     global _GRID_LOCAL_BASE, _GRID_DISK_BASE
     import copy
@@ -13835,8 +13887,9 @@ def _hydrate_grid_session_from_db(item_id: str, wa: str) -> Optional[dict]:
         sess["wallet_address"] = _norm_addr(wa)
         sess["item"] = item_eff
         sess["item_id"] = item_eff
-        sess.setdefault("running", True)
-        sess.setdefault("stopped", False)
+        sess.setdefault("running", False)
+        sess.setdefault("stopped", True)
+        sess.setdefault("autorun", False)
         sess["ticks"] = max(int(sess.get("ticks") or 0), int(best_tick or 0))
         if best_price is not None and sess.get("price") is None:
             sess["price"] = best_price
@@ -25656,6 +25709,7 @@ def _grid_block_unsigned_mutations():
 
 
 @app.route("/api/grid/start", methods=["POST"])
+@_grid_serialized_route
 def api_grid_start():
     body = request.get_json(silent=True) or {}
     wa = _grid_verified_user_wallet()
@@ -25882,6 +25936,7 @@ def api_grid_execute():
     return api_grid_tick()
 
 @app.route("/api/grid/tick", methods=["GET", "POST"])
+@_grid_serialized_route
 def api_grid_tick():
     if request.method == "GET":
         item_id = request.args.get("item") or request.args.get("item_id")
@@ -25910,6 +25965,8 @@ def api_grid_tick():
                 session = _grid_refresh_session_orders_from_db(item_id, wa, chain_eff) or session
         if not session:
             return err("grid not started (press Start first)", 404)
+        if not _grid_autorun_snapshot_allows(item_id, session, require_autorun=False):
+            return err("grid_session_not_running", 409)
     
         # ✅ Prefer explicit live price from frontend; otherwise use cached snapshot/live market price.
         new_price = None
@@ -26117,6 +26174,7 @@ def api_grid_summary():
     out.sort(key=lambda x: x.get("item") or "")
     return jsonify({"items": out})
 @app.route("/api/grid/stop", methods=["POST"])
+@_grid_serialized_route
 def api_grid_stop():
     """Stop a grid session, or stop a single order when an order id is provided.
 
@@ -26197,6 +26255,7 @@ def api_grid_stop():
 
 
 @app.route("/api/grid/stop_all", methods=["POST"])
+@_grid_serialized_route
 def api_grid_stop_all():
     """Stop this wallet’s grid sessions: cancel OPEN orders, keep history."""
     wa = _session_identity()
@@ -26225,9 +26284,27 @@ def api_grid_stop_all():
         GRID_SESSIONS[item_id] = _trim_grid_session(session)
     if not _persist_grid_state():
         return err("grid_stop_all_persistence_conflict", 409)
-    return jsonify({"status":"ok","stopped_all": True, "ts": now})
+    # Stop intent is durable before touching SQLite. On DB failure, never
+    # restart these sessions; the caller can safely retry the cancellation.
+    try:
+        conn = _db()
+        try:
+            with DB_WRITE_LOCK:
+                cur = conn.execute(
+                    "UPDATE grid_orders SET status='CANCELLED', cancelled_ts=COALESCE(cancelled_ts, ?), updated_ts=? "
+                    "WHERE wallet_address=? AND status='OPEN'",
+                    (now, now, wa),
+                )
+                cancelled = max(0, int(cur.rowcount or 0))
+                conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        return err("grid_stop_all_sqlite_failed_retry", 503)
+    return jsonify({"status":"ok","stopped_all": True, "cancelled_orders": cancelled, "ts": now})
 
 @app.route("/api/grid/history/clear", methods=["POST"])
+@_grid_serialized_route
 def api_grid_history_clear():
     """Clear history to free space.
 
@@ -26265,6 +26342,7 @@ def api_grid_history_clear():
     return jsonify({"status":"ok","cleared": True, "all": clear_all, "item": item, "ts": now_ts()})
 
 @app.route("/api/grid/reset_all", methods=["POST"])
+@_grid_serialized_route
 def api_grid_reset_all():
     """Hard reset: delete ALL sessions and configs."""
     _, denied = _require_owner_system_info()
@@ -26303,6 +26381,7 @@ def api_grid_ui_state():
         conn.close()
 
 @app.route("/api/grid/init", methods=["GET"])
+@_grid_serialized_route
 def api_grid_init():
     wa = _session_identity()
     if not wa:
@@ -26595,6 +26674,7 @@ def api_grid_budgets_by_chain():
 
 @app.route("/api/grid/order/stop", methods=["POST"])
 @app.route("/api/grid/order/pause", methods=["POST"])
+@_grid_serialized_route
 def api_grid_order_stop():
     """ENGINE-367 Pause: order → PAUSED + on-chain setSessionPaused(true) for GRID session.
 
@@ -26664,6 +26744,7 @@ def api_grid_order_stop():
     })
 
 @app.route("/api/grid/order/delete", methods=["POST", "DELETE"])
+@_grid_serialized_route
 def api_grid_order_delete():
     """ENGINE-367 Stop: remove order + finalize GRID CoreVault session (like NKR/Trader Stop).
 
@@ -26734,6 +26815,7 @@ def api_grid_order_delete():
 @app.route("/api/grid/order/resume", methods=["POST"])
 @app.route("/api/grid/order/start", methods=["POST"])
 @app.route("/api/grid/order/restart", methods=["POST"])
+@_grid_serialized_route
 def api_grid_order_resume():
     """ENGINE-367 Resume: order → OPEN + on-chain setSessionPaused(false)."""
     wa = _require_auth()
@@ -26829,6 +26911,7 @@ def api_grid_config():
 
 
 @app.route("/api/grid/autorun", methods=["POST"])
+@_grid_serialized_route
 def api_grid_autorun():
     """
     Enable/disable automatic ticking with real live prices.
@@ -29239,6 +29322,7 @@ def api_nexus_capital_route_audit():
 
 
 @app.route("/api/grid/manual/add", methods=["POST"])
+@_grid_serialized_route
 def api_grid_manual_add():
     """Add a manual order (OPEN) into an existing grid session.
 
@@ -36112,18 +36196,19 @@ def _restore_persisted_grid_autoruns() -> None:
         if nowf - float(_GRID_AUTORUN_RESTORE_LAST_TS or 0.0) < _GRID_AUTORUN_RESTORE_INTERVAL_SEC:
             return
         _GRID_AUTORUN_RESTORE_LAST_TS = nowf
-    for item_id, sess in list((GRID_SESSIONS or {}).items()):
-        if not isinstance(sess, dict):
-            continue
-        running = bool(sess.get("running", True)) and not bool(sess.get("stopped", False))
-        autorun = bool(sess.get("autorun", True))
-        if not running or not autorun:
-            continue
-        try:
-            interval = max(2.0, float(sess.get("autorun_interval") or 10.0))
-        except Exception:
-            interval = 10.0
-        _ensure_grid_autorun(str(item_id), interval)
+    with _grid_execution_guard():
+        for item_id, sess in list((GRID_SESSIONS or {}).items()):
+            if not isinstance(sess, dict):
+                continue
+            running = sess.get("running") is True and not bool(sess.get("stopped", False))
+            autorun = sess.get("autorun") is True
+            if not running or not autorun:
+                continue
+            try:
+                interval = max(2.0, float(sess.get("autorun_interval") or 10.0))
+            except Exception:
+                interval = 10.0
+            _ensure_grid_autorun(str(item_id), interval)
 
 
 def _grid_autorun_worker_key(item_id: str, session: dict) -> str:
@@ -36145,7 +36230,7 @@ def _grid_autorun_worker_key(item_id: str, session: dict) -> str:
     return f"{chain}:{symbol}" if symbol else ""
 
 
-def _grid_autorun_snapshot_allows(item_id: str, session: dict) -> bool:
+def _grid_autorun_snapshot_allows(item_id: str, session: dict, require_autorun=True) -> bool:
     """Fail closed if shared persisted state no longer permits this worker."""
     if not isinstance(session, dict):
         return False
@@ -36162,7 +36247,7 @@ def _grid_autorun_snapshot_allows(item_id: str, session: dict) -> bool:
                 continue
             if _norm_addr(saved.get("wallet_address") or "") != owner:
                 return False
-            if saved.get("stopped") or not saved.get("running", True) or not saved.get("autorun", True):
+            if saved.get("stopped") or saved.get("running") is not True or (require_autorun and saved.get("autorun") is not True):
                 return False
             matched = True
         return matched
@@ -36353,116 +36438,118 @@ def _autorun_loop(item_id: str, stop_evt: threading.Event, interval: float):
             if not _grid_autorun_lease_acquire(item_id, interval):
                 break
             try:
-                session = GRID_SESSIONS.get(item_id)
-                if not _grid_autorun_snapshot_allows(item_id, session):
-                    break
-                if session and bool(session.get("running", True)) and not bool(session.get("stopped", False)) and bool(session.get("autorun", True)):
-                    # ENGINE-461: SQLite is the authoritative order source. Refresh it
-                    # before every autorun decision so target/max-loss changes and the
-                    # persisted OPEN state cannot be missed by a stale RAM session.
-                    wa = str(session.get("wallet_address") or "")
-                    if wa:
+                with _grid_execution_guard():
+                    if stop_evt.is_set():
+                        break
+                    session = GRID_SESSIONS.get(item_id)
+                    if not _grid_autorun_snapshot_allows(item_id, session):
+                        break
+                    if session and bool(session.get("running", True)) and not bool(session.get("stopped", False)) and bool(session.get("autorun", True)):
+                        # ENGINE-461: SQLite is the authoritative order source. Refresh it
+                        # before every autorun decision so target/max-loss changes and the
+                        # persisted OPEN state cannot be missed by a stale RAM session.
+                        wa = str(session.get("wallet_address") or "")
+                        if wa:
+                            session = _grid_refresh_session_orders_from_db(item_id, wa, _grid_chain_key(item_id))
+                            if not isinstance(session, dict):
+                                break
+                            # ENGINE-462: repair the exact legacy state seen in production:
+                            # FILLED locally, no sell transaction, asset still in Vault.
+                            try:
+                                session = _grid_recover_false_filled_exit_orders(item_id, session) or session
+                            except Exception as recovery_exc:
+                                _live_engine_mark(
+                                    "GRID", status="running", decision="FALSE_FILLED_RECOVERY_ERROR",
+                                    reason="Grid false-FILLED recovery could not complete this tick",
+                                    last_error=str(recovery_exc)[:500],
+                                )
+
+                        # Resolve a fresh backend price. _get_live_price_for_item requires
+                        # snapshot metadata; after deploy that metadata may be absent. Fall
+                        # back to the same static CoinGecko mapping used by /api/grid/tick.
+                        p = _get_live_price_for_item(item_id)
+                        if p is None or not (float(p or 0.0) > 0):
+                            try:
+                                sym = _symbol_from_item(item_id)
+                                cg_id = _STATIC_CG_IDS.get(sym) or COINGECKO_KNOWN.get(sym)
+                                if cg_id:
+                                    live = _cg_market_snapshot(str(cg_id)) or {}
+                                    p2 = float(live.get("price") or live.get("current_price") or 0.0)
+                                    if p2 > 0:
+                                        p = p2
+                                        snap_data = {"ts": now_ts(), "data": {"id": cg_id, "mode": "market", "symbol": sym, "price": p2}}
+                                        for it in _grid_item_variants(item_id):
+                                            SNAPSHOTS[it] = snap_data
+                            except Exception:
+                                p = None
+                        if stop_evt.is_set() or not _grid_autorun_snapshot_allows(item_id, session):
+                            break
+                        updated = _sim_tick(session, new_price=p)
+                        _grid_sessions_set(item_id, _trim_grid_session(updated))
                         try:
-                            session = _grid_refresh_session_orders_from_db(item_id, wa, _grid_chain_key(item_id)) or session
+                            _grid_sync_session_orders_to_db(
+                                session.get("wallet_address") or "", item_id,
+                                updated.get("orders") or [], chain=_grid_chain_key(item_id), current_price=updated.get("price")
+                            )
                         except Exception:
                             pass
-                        # ENGINE-462: repair the exact legacy state seen in production:
-                        # FILLED locally, no sell transaction, asset still in Vault.
-                        try:
-                            session = _grid_recover_false_filled_exit_orders(item_id, session) or session
-                        except Exception as recovery_exc:
-                            _live_engine_mark(
-                                "GRID", status="running", decision="FALSE_FILLED_RECOVERY_ERROR",
-                                reason="Grid false-FILLED recovery could not complete this tick",
-                                last_error=str(recovery_exc)[:500],
-                            )
-
-                    # Resolve a fresh backend price. _get_live_price_for_item requires
-                    # snapshot metadata; after deploy that metadata may be absent. Fall
-                    # back to the same static CoinGecko mapping used by /api/grid/tick.
-                    p = _get_live_price_for_item(item_id)
-                    if p is None or not (float(p or 0.0) > 0):
-                        try:
-                            sym = _symbol_from_item(item_id)
-                            cg_id = _STATIC_CG_IDS.get(sym) or COINGECKO_KNOWN.get(sym)
-                            if cg_id:
-                                live = _cg_market_snapshot(str(cg_id)) or {}
-                                p2 = float(live.get("price") or live.get("current_price") or 0.0)
-                                if p2 > 0:
-                                    p = p2
-                                    snap_data = {"ts": now_ts(), "data": {"id": cg_id, "mode": "market", "symbol": sym, "price": p2}}
-                                    for it in _grid_item_variants(item_id):
-                                        SNAPSHOTS[it] = snap_data
-                        except Exception:
-                            p = None
-                    if stop_evt.is_set() or not _grid_autorun_snapshot_allows(item_id, session):
-                        break
-                    updated = _sim_tick(session, new_price=p)
-                    _grid_sessions_set(item_id, _trim_grid_session(updated))
-                    try:
-                        _grid_sync_session_orders_to_db(
-                            session.get("wallet_address") or "", item_id,
-                            updated.get("orders") or [], chain=_grid_chain_key(item_id), current_price=updated.get("price")
-                        )
-                    except Exception:
-                        pass
-                    _persist_grid_state()
-                    open_orders = [o for o in (updated.get("orders") or []) if isinstance(o, dict) and str(o.get("status") or "").upper() == "OPEN"]
-                    symbol = _symbol_from_item(item_id)
-                    pending_sells = [o for o in open_orders if o.get("sell_pending") or (o.get("vault_exit") if isinstance(o.get("vault_exit"), dict) else None)]
-                    filled_now = int(updated.get("filled_now") or 0)
-                    px = float(updated.get("price") or p or 0)
-                    if filled_now > 0:
-                        decision = "VAULT_SELL_FILLED"
-                        reason = f"Grid filled {filled_now} order(s) on {_grid_chain_key(item_id)}"
-                        last_err = ""
-                        pending_tx = ""
-                        for o in (updated.get("orders") or []):
-                            if isinstance(o, dict) and str(o.get("status") or "").upper() == "FILLED" and o.get("tx_hash"):
-                                pending_tx = str(o.get("tx_hash") or "")
-                                break
-                    elif pending_sells:
-                        pr = str((pending_sells[0].get("sell_pending_reason") or (pending_sells[0].get("vault_exit") or {}).get("reason") or "sell_pending"))[:200]
-                        decision = "VAULT_SELL_RETRY"
-                        reason = f"Target hit · Vault sell pending: {pr}"
-                        last_err = pr
-                        pending_tx = ""
-                    elif open_orders:
-                        # Surface whether live price is already at/above any SELL target.
-                        hit_info = []
-                        for o in open_orders:
-                            if str(o.get("side") or "").upper() != "SELL":
-                                continue
-                            try:
-                                top = float(o.get("price") or 0)
-                            except Exception:
-                                top = 0.0
-                            if top > 0 and px + max(1e-12, abs(top) * 1e-9) >= top:
-                                hit_info.append(f"live {px} >= target {top}")
-                        if hit_info:
-                            decision = "SELL_TARGET_HIT_NO_EXIT"
-                            reason = f"Price at target but sell did not execute: {hit_info[0]}"
-                            last_err = hit_info[0]
-                        else:
-                            decision = "MONITOR"
-                            reason = f"Monitoring {len(open_orders)} active Grid order(s) on {_grid_chain_key(item_id)}"
+                        _persist_grid_state()
+                        open_orders = [o for o in (updated.get("orders") or []) if isinstance(o, dict) and str(o.get("status") or "").upper() == "OPEN"]
+                        symbol = _symbol_from_item(item_id)
+                        pending_sells = [o for o in open_orders if o.get("sell_pending") or (o.get("vault_exit") if isinstance(o.get("vault_exit"), dict) else None)]
+                        filled_now = int(updated.get("filled_now") or 0)
+                        px = float(updated.get("price") or p or 0)
+                        if filled_now > 0:
+                            decision = "VAULT_SELL_FILLED"
+                            reason = f"Grid filled {filled_now} order(s) on {_grid_chain_key(item_id)}"
                             last_err = ""
-                        pending_tx = ""
+                            pending_tx = ""
+                            for o in (updated.get("orders") or []):
+                                if isinstance(o, dict) and str(o.get("status") or "").upper() == "FILLED" and o.get("tx_hash"):
+                                    pending_tx = str(o.get("tx_hash") or "")
+                                    break
+                        elif pending_sells:
+                            pr = str((pending_sells[0].get("sell_pending_reason") or (pending_sells[0].get("vault_exit") or {}).get("reason") or "sell_pending"))[:200]
+                            decision = "VAULT_SELL_RETRY"
+                            reason = f"Target hit · Vault sell pending: {pr}"
+                            last_err = pr
+                            pending_tx = ""
+                        elif open_orders:
+                            # Surface whether live price is already at/above any SELL target.
+                            hit_info = []
+                            for o in open_orders:
+                                if str(o.get("side") or "").upper() != "SELL":
+                                    continue
+                                try:
+                                    top = float(o.get("price") or 0)
+                                except Exception:
+                                    top = 0.0
+                                if top > 0 and px + max(1e-12, abs(top) * 1e-9) >= top:
+                                    hit_info.append(f"live {px} >= target {top}")
+                            if hit_info:
+                                decision = "SELL_TARGET_HIT_NO_EXIT"
+                                reason = f"Price at target but sell did not execute: {hit_info[0]}"
+                                last_err = hit_info[0]
+                            else:
+                                decision = "MONITOR"
+                                reason = f"Monitoring {len(open_orders)} active Grid order(s) on {_grid_chain_key(item_id)}"
+                                last_err = ""
+                            pending_tx = ""
+                        else:
+                            decision = "IDLE"
+                            reason = "No open Grid orders"
+                            last_err = ""
+                            pending_tx = ""
+                        _live_engine_mark(
+                            "GRID", tick=True, status="running", assets_scanned=1,
+                            tradable_assets=(1 if open_orders else 0), best_candidate=symbol,
+                            candidate_price=px,
+                            decision=decision, reason=reason,
+                            last_error=last_err, pending_tx=pending_tx,
+                        )
                     else:
-                        decision = "IDLE"
-                        reason = "No open Grid orders"
-                        last_err = ""
-                        pending_tx = ""
-                    _live_engine_mark(
-                        "GRID", tick=True, status="running", assets_scanned=1,
-                        tradable_assets=(1 if open_orders else 0), best_candidate=symbol,
-                        candidate_price=px,
-                        decision=decision, reason=reason,
-                        last_error=last_err, pending_tx=pending_tx,
-                    )
-                else:
-                    _live_engine_mark("GRID", status="idle", decision="IDLE", reason="No running Grid session")
-                    break
+                        _live_engine_mark("GRID", status="idle", decision="IDLE", reason="No running Grid session")
+                        break
             except Exception as exc:
                 _live_engine_mark("GRID", tick=True, status="error", decision="ERROR", reason="Grid worker tick failed", last_error=str(exc)[:1000])
             stop_evt.wait(interval)
