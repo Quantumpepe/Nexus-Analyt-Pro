@@ -47477,50 +47477,34 @@ def _live_clear_entry_blockers_for_session(wallet: str, row: dict, reason: str =
     finally: conn.close()
 
 def _nkr_entry_guard_force_clear_stale(wallet: str, live_row: dict, max_age_sec: int = 15) -> None:
-    """ENGINE-418: hard-clear stuck ENTRY_INFLIGHT when no on-chain position is open.
-
-    Deletes the local guard immediately and aborts durable ENTRY rows that never
-    got a real tx_hash — including false SUCCEEDED / RECOVERING locks that left
-    the session blocked with Position WAITING forever.
-    """
-    key = _nkr_entry_guard_key(wallet, live_row)
+    """Release only expired, never-submitted ENTRY reservations for this session."""
+    identity = _nkr_session_identity(wallet=wallet, live_row=live_row)
+    if not identity.get("controllable"):
+        return
     nowi = int(time.time())
-    if key:
-        conn = _db()
-        try:
-            with DB_WRITE_LOCK:
-                conn.execute("DELETE FROM nexus_nkr_entry_guards WHERE guard_key=?", (key,))
-                conn.execute("DELETE FROM nexus_nkr_entry_guards WHERE expires_ts<=?", (nowi,))
-                conn.commit()
-        finally:
-            conn.close()
+    cutoff = nowi - max(0, int(max_age_sec))
+    conn = _db()
     try:
-        identity = _nkr_session_identity(wallet=wallet, live_row=live_row)
-        if not identity.get("controllable"):
-            return
-        wa = str(identity.get("wallet") or "").lower()
-        cid = int(identity.get("chainId") or 0)
-        vault = str(identity.get("vault") or "").lower()
-        sid = str(identity.get("onchainSessionId") or "")
-        conn = _db()
-        try:
-            with DB_WRITE_LOCK:
-                # Any ENTRY without a real broadcast tx is safe to abort when flat.
-                conn.execute(
-                    "UPDATE nexus_live_operations SET status='ABORTED', updated_ts=?, "
-                    "error_text='entry_guard_hard_clear_flat_session' "
-                    "WHERE op_type='ENTRY' AND lower(wallet_address)=? AND chain_id=? "
-                    "AND lower(vault_address)=? AND onchain_session_id=? "
-                    "AND (tx_hash IS NULL OR tx_hash='' OR tx_hash='0x' OR length(tx_hash)<10) "
-                    "AND status IN ('RESERVED','SUBMITTING','CONFIRMING','RECOVERING','SUCCEEDED') "
-                    "AND COALESCE(privy_idempotency_key,'') NOT LIKE 'nt574-%'",
-                    (nowi, wa, cid, vault, sid),
-                )
-                conn.commit()
-        finally:
-            conn.close()
-    except Exception:
-        pass
+        with DB_WRITE_LOCK:
+            conn.execute(
+                "UPDATE nexus_live_operations SET status='ABORTED', updated_ts=?, "
+                "completed_ts=?, error_text='expired_unsubmitted_entry' "
+                "WHERE op_type='ENTRY' AND lower(wallet_address)=? AND chain_id=? "
+                "AND lower(vault_address)=? AND onchain_session_id=? "
+                "AND status='RESERVED' AND expires_ts<=? AND updated_ts<=? "
+                "AND COALESCE(tx_hash,'')='' AND COALESCE(privy_idempotency_key,'')='' "
+                "AND COALESCE(request_body_hash,'')=''",
+                (nowi, nowi, identity["walletAddress"].lower(), identity["chainId"],
+                 identity["vaultAddress"].lower(), identity["onchainSessionId"], nowi, cutoff),
+            )
+            conn.execute(
+                "DELETE FROM nexus_nkr_entry_guards WHERE guard_key=? "
+                "AND expires_ts<=? AND acquired_ts<=?",
+                (identity["identityKey"], nowi, cutoff),
+            )
+            conn.commit()
+    finally:
+        conn.close()
 
 
 # ENGINE-409: durable NKR session-position lock. The old one-position protection was
