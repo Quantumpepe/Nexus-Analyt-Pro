@@ -362,6 +362,12 @@ def _live_engine_tables_init():
                 )
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_live_vault_wallet_engine_status ON nexus_live_core_vault_sessions(wallet_address, engine, status, updated_ts DESC)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS nexus_live_stop_intents (
+                wallet_address TEXT NOT NULL, engine TEXT NOT NULL, chain_id INTEGER NOT NULL,
+                vault_address TEXT NOT NULL, onchain_session_id TEXT NOT NULL,
+                requested_ts INTEGER NOT NULL,
+                PRIMARY KEY(wallet_address, engine, chain_id, vault_address, onchain_session_id)
+            )""")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS nexus_live_engine_runtime_health (
                     engine TEXT PRIMARY KEY,
@@ -442,6 +448,28 @@ def _nkr_session_identity(wallet: str = "", chain_id: int = 0, vault: str = "", 
         "identityKey": key,
         "controllable": controllable,
     }
+
+
+def _live_stop_intent_exists(conn, identity, engine=None):
+    if not identity.get("controllable"):
+        return False
+    args = (identity["walletAddress"].lower(), identity["chainId"],
+            identity["vaultAddress"].lower(), identity["onchainSessionId"])
+    sql = ("SELECT 1 FROM nexus_live_stop_intents WHERE wallet_address=? AND chain_id=? "
+           "AND vault_address=? AND onchain_session_id=?")
+    if engine is not None:
+        sql += " AND engine=?"
+        args += (str(engine).upper(),)
+    return conn.execute(sql + " LIMIT 1", args).fetchone() is not None
+
+
+def _live_has_stop_intent(wallet, row, engine=None):
+    identity = _nkr_session_identity(wallet=wallet, live_row=row)
+    conn = _db()
+    try:
+        return _live_stop_intent_exists(conn, identity, engine)
+    finally:
+        conn.close()
 
 
 def _live_ops_init():
@@ -530,6 +558,8 @@ def _live_op_reserve(
                 "WHERE status='CONFIRMING' AND expires_ts<=? AND tx_hash IS NOT NULL AND length(tx_hash)>=10",
                 (nowi, nowi + 300, nowi),
             )
+            if biz[0] == "ENTRY" and _live_stop_intent_exists(conn, identity):
+                return None
             # ENGINE-574: an unresolved protected trade blocks new cycles and closing
             # operations for the same session, even if a stale slot/position read
             # proposes a different business key. SQLite's write transaction serializes
@@ -832,7 +862,13 @@ def _live_session_register(wallet, engine, wallet_id, vault, session_id, tx_hash
                     privy_wallet_id=excluded.privy_wallet_id,
                     tx_hash=CASE WHEN excluded.tx_hash IS NOT NULL AND trim(excluded.tx_hash)<>''
                                  THEN excluded.tx_hash ELSE nexus_live_core_vault_sessions.tx_hash END,
-                    budget_units=excluded.budget_units, status=excluded.status, updated_ts=excluded.updated_ts,
+                    budget_units=excluded.budget_units, status=CASE WHEN EXISTS (
+                        SELECT 1 FROM nexus_live_stop_intents AS stop
+                        WHERE stop.wallet_address=lower(excluded.wallet_address)
+                        AND stop.engine=excluded.engine AND stop.chain_id=excluded.chain_id
+                        AND stop.vault_address=lower(excluded.vault_address)
+                        AND stop.onchain_session_id=excluded.onchain_session_id
+                    ) THEN 'CLOSING' ELSE excluded.status END, updated_ts=excluded.updated_ts,
                     finalized_tx_hash=NULL, last_error=NULL
             """, (_norm_addr(wallet), str(engine).upper(), int(chain_id), _norm_addr(vault), str(wallet_id), str(session_id), str(tx_hash or ""), str(int(budget_units or 0)), status_u, nowi, nowi))
             conn.commit()
@@ -1333,7 +1369,7 @@ def _live_stop_worker(wallet: str, engine: str, rows: list[dict]):
                 conn = _db()
                 try:
                     with DB_WRITE_LOCK:
-                        conn.execute("UPDATE nexus_live_core_vault_sessions SET status='ERROR', updated_ts=?, last_error=? WHERE id=?", (int(time.time()), msg, row.get("id")))
+                        conn.execute("UPDATE nexus_live_core_vault_sessions SET status='CLOSING', updated_ts=?, last_error=? WHERE id=? AND status<>'FINALIZED'", (int(time.time()), msg, row.get("id")))
                         conn.commit()
                 finally:
                     conn.close()
@@ -1416,23 +1452,39 @@ def _live_finalize_engine_sessions(wallet, engine, target_session_id=None, targe
                 _nkr_set_exact_local_session_state(wallet, int(row.get("chain_id") or 0), str(row.get("onchain_session_id") or ""), "STOPPING", "Stop & Exit requested: open positions will be sold before finalization")
         elif not target_sid:
             _nkr_set_local_stop_state(wallet, "STOPPING", "Stop & Exit requested: open positions will be sold before finalization")
-    # ENGINE-437: Stop/finalize is independent of ENTRY locks.
-    for _stop_row in (rows or []):
-        try: _live_clear_entry_blockers_for_session(wallet, _stop_row, reason="stop_requested_entry_blocker_cleared")
-        except Exception: pass
-
-    # Keep every paused/open session visible and mark the live registry as closing
-    # before the asynchronous worker starts. This prevents the UI from falling
-    # back to PAUSED or hiding the session while an exit is pending.
+    # Persist the explicit intent before starting any asynchronous exit work.
     if rows:
         conn = _db()
         try:
             with DB_WRITE_LOCK:
-                ids = [int(x.get("id")) for x in rows if x.get("id") is not None]
-                for row_id in ids:
+                conn.execute("BEGIN IMMEDIATE")
+                for row in rows:
+                    ident = _nkr_session_identity(wallet=wallet, live_row=row)
+                    eng = str(engine).upper()
+                    if not ident.get("controllable"):
+                        raise RuntimeError("stop_identity_not_controllable")
+                    args = (ident["walletAddress"].lower(), eng, ident["chainId"],
+                            ident["vaultAddress"].lower(), ident["onchainSessionId"])
+                    cur = conn.execute(
+                        "UPDATE nexus_live_core_vault_sessions SET status='CLOSING', updated_ts=? "
+                        "WHERE lower(wallet_address)=? AND engine=? AND chain_id=? "
+                        "AND lower(vault_address)=? AND onchain_session_id=? AND status<>'FINALIZED'",
+                        (int(time.time()),) + args,
+                    )
+                    if cur.rowcount != 1:
+                        raise RuntimeError("stop_registry_identity_mismatch")
                     conn.execute(
-                        "UPDATE nexus_live_core_vault_sessions SET status='CLOSING', updated_ts=?, last_error=NULL WHERE id=?",
-                        (int(time.time()), row_id),
+                        "INSERT OR IGNORE INTO nexus_live_stop_intents VALUES (?,?,?,?,?,?)",
+                        args + (int(time.time()),),
+                    )
+                    # Never clear or abort an operation that might have been sent.
+                    conn.execute(
+                        "UPDATE nexus_live_operations SET status='ABORTED', updated_ts=?, completed_ts=?, "
+                        "error_text='explicit_stop_before_submission' WHERE wallet_address=? AND chain_id=? "
+                        "AND vault_address=? AND onchain_session_id=? AND op_type='ENTRY' AND status='RESERVED' "
+                        "AND COALESCE(tx_hash,'')='' AND COALESCE(privy_idempotency_key,'')='' "
+                        "AND COALESCE(request_body_hash,'')=''",
+                        (int(time.time()), int(time.time()), args[0], args[2], args[3], args[4]),
                     )
                 conn.commit()
         finally:
@@ -49114,7 +49166,7 @@ def _core_finalize_closing_session_async(wallet: str, row: dict) -> bool:
                 reason=f"{eng} CoreVault session {key[2]} is CLOSING; completing exit/finalize",
                 pending_tx="submitting", last_error="",
             )
-            result = _finalize_one_live_session(wallet, eng, dict(row))
+            result = _finalize_one_live_session(wallet, eng, dict(row), allow_early_nkr_stop=_live_has_stop_intent(wallet, row, eng))
             if eng == "NKR":
                 _nkr_set_exact_local_session_state(
                     wallet, key[0], key[2], "FINALIZED",
@@ -49465,6 +49517,8 @@ def _nkr_live_worker_cycle() -> None:
                 # session out of the worker or make System Info report the wrong lifecycle.
                 _status_map = {1: "ACTIVE", 2: "PAUSED", 3: "CLOSING", 4: "FINALIZED"}
                 _chain_status = _status_map.get(_onchain_status)
+                if _onchain_status in (1, 2) and _live_has_stop_intent(wallet, _row, worker_engine):
+                    _chain_status = "CLOSING"
                 if _chain_status:
                     _local_status = str((_row or {}).get("status") or "").upper()
                     _row["status"] = _chain_status
@@ -49481,7 +49535,7 @@ def _nkr_live_worker_cycle() -> None:
                         finally:
                             conn.close()
 
-                if _onchain_status == 3:
+                if _chain_status == "CLOSING":
                     closing_rows.append(dict(_row))
                 elif _onchain_status == 4:
                     if worker_engine == "NKR":
@@ -49499,6 +49553,7 @@ def _nkr_live_worker_cycle() -> None:
             r for r in wallet_rows
             if str(r.get("status") or "").upper() in {"ACTIVE", "ERROR"}
             and _nkr_closing_finalize_key(r) not in closing_keys
+            and not _live_has_stop_intent(wallet, r, worker_engine)
         ]
         # Extra guard: NKR presentation-layer user pause (even if registry lag).
         # TRADER pause/state is owned by its own queue + exact CoreVault row.
