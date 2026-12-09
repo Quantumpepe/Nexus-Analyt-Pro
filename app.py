@@ -18578,6 +18578,51 @@ def _health_for_symbol(sym: str, series):
     return {"symbol": sym, "last": p1, "pct": pct}
 
 
+# Compare-only quote cache; do not change shared trading or chart cache policies.
+_COMPARE_LIVE_QUOTES = {}
+_COMPARE_LIVE_QUOTES_LOCK = threading.Lock()
+
+def _compare_live_quotes(coin_ids):
+    ids = sorted(set(cid for cid in coin_ids if cid))
+    if not ids:
+        return {}
+    with _COMPARE_LIVE_QUOTES_LOCK:
+        now = time.time()
+        missing = [cid for cid in ids if now - _COMPARE_LIVE_QUOTES.get(cid, (0, None))[0] >= 60]
+        if missing:
+            try:
+                rows = _cg_request_json(f"{COINGECKO_BASE}/coins/markets", params={
+                    "vs_currency": "usd", "ids": ",".join(missing),
+                    "per_page": 250, "page": 1, "sparkline": "false",
+                }, timeout=15) or []
+                from datetime import datetime, timezone
+                for row in rows:
+                    try:
+                        cid = row.get("id")
+                        px = float(row["current_price"])
+                        ts = int(datetime.fromisoformat(str(row["last_updated"]).replace("Z", "+00:00")).timestamp() * 1000)
+                        if cid in missing and math.isfinite(px) and px > 0 and 0 <= now*1000-ts <= 300000:
+                            _COMPARE_LIVE_QUOTES[cid] = (now, [ts, px])
+                    except (TypeError, ValueError, KeyError, OverflowError):
+                        continue
+            except Exception:
+                pass
+            # Also throttle failed/missing quotes, without inventing timestamps.
+            for cid in missing:
+                if _COMPARE_LIVE_QUOTES.get(cid, (0, None))[0] != now:
+                    _COMPARE_LIVE_QUOTES[cid] = (now, None)
+        return {cid: _COMPARE_LIVE_QUOTES[cid][1] for cid in ids
+                if cid in _COMPARE_LIVE_QUOTES and _COMPARE_LIVE_QUOTES[cid][1] is not None
+                and 0 <= time.time()*1000-_COMPARE_LIVE_QUOTES[cid][1][0] <= 300000}
+
+def _compare_append_live_point(series, quote):
+    if not series or not quote:
+        return series
+    # Never replace a historical point, append a stale quote, or mix currencies.
+    if quote[0] > series[-1][0]:
+        return list(series) + [list(quote)]
+    return series
+
 @app.route("/api/compare", methods=["GET", "OPTIONS"])
 def api_compare():
     # Preflight
@@ -18645,11 +18690,14 @@ def api_compare():
         errors = {}
         health_out = {}
 
+        live_quotes = _compare_live_quotes(coin_ids.values())
+
         # Independent historical price reads used to run serially (one 8s upstream timeout
         # per symbol). Parallelism only affects this read-only Compare endpoint.
         def _load_compare_symbol(sym):
             try:
                 series = _get_series_for_symbol(sym, days, coin_ids.get(sym, "")) or []
+                series = _compare_append_live_point(series, live_quotes.get(coin_ids.get(sym, "")))
                 try:
                     dc = _daily_close(series)
                     daily = dc[-(days + 2):] if days and len(dc) > (days + 2) else dc
@@ -18696,6 +18744,10 @@ def api_compare():
             "daily": daily_out,
             "errors": errors,
             "updated_at": int(time.time()),
+            "quote_currency": "usd",
+            "latest_observed_at": {sym: pts[-1][0] if pts else None for sym, pts in series_out.items()},
+            "live_quote_at": {sym: live_quotes[coin_ids[sym]][0] for sym in symbols
+                              if sym in coin_ids and coin_ids[sym] in live_quotes},
         }
         if health_out:
             out["health"] = health_out
