@@ -2,7 +2,7 @@
 
 No app import in the master process, no Flask request and no direct trade calls.
 Enable explicitly only after lifecycle and recovery integration tests.
-Grid and LP-refill startup are deliberately not changed here.
+Grid restore also runs in the opted-in supervisor. LP refill is unchanged.
 """
 import importlib
 import os
@@ -30,9 +30,16 @@ def post_worker_init(worker):
         return
     nexus = importlib.import_module("app")
     stop = threading.Event()
+    def ensure_workers():
+        # Restore Grid independently of the NKR/Trader startup result.
+        for name in ("_ensure_nkr_live_worker_started", "_restore_persisted_grid_autoruns"):
+            try:
+                getattr(nexus, name)()
+            except Exception as exc:
+                worker.log.warning("Nexus %s retry: %s", name, type(exc).__name__)
     supervisor = threading.Thread(
         target=_supervise_nkr_trader,
-        args=(stop, worker.log, nexus._ensure_nkr_live_worker_started),
+        args=(stop, worker.log, ensure_workers),
         name="nexus-nkr-trader-supervisor",
         daemon=True,
     )
