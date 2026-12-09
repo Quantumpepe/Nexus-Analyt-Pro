@@ -26190,7 +26190,8 @@ def api_grid_stop():
     except Exception:
         visible = {"orders": []}
 
-    _persist_grid_state()
+    if not _persist_grid_state():
+        return err("grid_stop_persistence_conflict", 409)
     return jsonify({"status": "ok", "item": item_id, "active_item": item_id, "active_chain": chain_eff, "stopped": True, **visible, "orders_source": "sqlite", "ts": now})
 
 
@@ -26870,9 +26871,10 @@ def api_grid_autorun():
         session["autorun"] = bool(enable)
         session["autorun_interval"] = interval
         _grid_sessions_set(item_id, session)
-        _persist_grid_state()
+        if not _persist_grid_state():
+            return err("grid_autorun_persistence_conflict", 409)
     except Exception:
-        pass
+        return err("grid_autorun_persistence_unavailable", 503)
 
     if not enable:
         return jsonify({"status": "ok", "item": item_id, "autorun": False, "interval": interval})
@@ -36141,6 +36143,31 @@ def _grid_autorun_worker_key(item_id: str, session: dict) -> str:
     return f"{chain}:{symbol}" if symbol else ""
 
 
+def _grid_autorun_snapshot_allows(item_id: str, session: dict) -> bool:
+    """Fail closed if shared persisted state no longer permits this worker."""
+    if not isinstance(session, dict):
+        return False
+    key = _grid_autorun_worker_key(item_id, session)
+    owner = _norm_addr(session.get("wallet_address") or "")
+    if not key or not owner:
+        return False
+    try:
+        with _process_lock(GRID_STATE_PATH + ".lock", wait=True):
+            snapshot = _grid_read_snapshot()
+        matched = False
+        for alias, saved in snapshot.get("GRID_SESSIONS", {}).items():
+            if _grid_autorun_worker_key(alias, saved) != key:
+                continue
+            if _norm_addr(saved.get("wallet_address") or "") != owner:
+                return False
+            if saved.get("stopped") or not saved.get("running", True) or not saved.get("autorun", True):
+                return False
+            matched = True
+        return matched
+    except Exception:
+        return False
+
+
 def _grid_autorun_guard_path(worker_key: str) -> str:
     import hashlib
     return GRID_STATE_PATH + ".worker-" + hashlib.sha256(worker_key.encode("utf-8")).hexdigest() + ".lock"
@@ -36162,7 +36189,7 @@ def _ensure_grid_autorun(item_id: str, interval: float = 10.0) -> None:
     """Start at most one ticker per canonical asset on the shared disk."""
     item_id = str(item_id or "").strip()
     worker_key = _grid_autorun_worker_key(item_id, GRID_SESSIONS.get(item_id))
-    if not worker_key:
+    if not worker_key or not _grid_autorun_snapshot_allows(item_id, GRID_SESSIONS.get(item_id)):
         return
     interval = max(2.0, float(interval or 10.0))
     with _GRID_AUTORUN_START_LOCK:
@@ -36325,6 +36352,8 @@ def _autorun_loop(item_id: str, stop_evt: threading.Event, interval: float):
                 break
             try:
                 session = GRID_SESSIONS.get(item_id)
+                if not _grid_autorun_snapshot_allows(item_id, session):
+                    break
                 if session and bool(session.get("running", True)) and not bool(session.get("stopped", False)) and bool(session.get("autorun", True)):
                     # ENGINE-461: SQLite is the authoritative order source. Refresh it
                     # before every autorun decision so target/max-loss changes and the
@@ -36364,7 +36393,7 @@ def _autorun_loop(item_id: str, stop_evt: threading.Event, interval: float):
                                         SNAPSHOTS[it] = snap_data
                         except Exception:
                             p = None
-                    if stop_evt.is_set():
+                    if stop_evt.is_set() or not _grid_autorun_snapshot_allows(item_id, session):
                         break
                     updated = _sim_tick(session, new_price=p)
                     _grid_sessions_set(item_id, _trim_grid_session(updated))
