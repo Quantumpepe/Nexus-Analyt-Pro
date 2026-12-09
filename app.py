@@ -26203,7 +26203,7 @@ def api_grid_stop_all():
     if not wa:
         return err("verified_wallet_required", 401)
     now = now_ts()
-    for item_id, session in (GRID_SESSIONS or {}).items():
+    for item_id, session in list((GRID_SESSIONS or {}).items()):
         if not isinstance(session, dict) or _norm_addr(session.get("wallet_address") or "") != wa:
             continue
         for o in session.get("orders") or []:
@@ -26221,8 +26221,10 @@ def api_grid_stop_all():
                     pass
                 o["cancelled_ts"] = now
         session["stopped"] = True
+        session["running"] = False
         GRID_SESSIONS[item_id] = _trim_grid_session(session)
-    _persist_grid_state()
+    if not _persist_grid_state():
+        return err("grid_stop_all_persistence_conflict", 409)
     return jsonify({"status":"ok","stopped_all": True, "ts": now})
 
 @app.route("/api/grid/history/clear", methods=["POST"])
