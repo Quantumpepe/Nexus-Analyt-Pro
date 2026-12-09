@@ -47529,7 +47529,7 @@ def _live_clear_entry_blockers_for_session(wallet: str, row: dict, reason: str =
     try:
         with DB_WRITE_LOCK:
             conn.execute("DELETE FROM nexus_nkr_entry_guards WHERE guard_key=?", (str(ident.get("identityKey") or ""),))
-            conn.execute("UPDATE nexus_live_operations SET status='ABORTED', updated_ts=?, completed_ts=?, error_text=? WHERE op_type='ENTRY' AND lower(wallet_address)=? AND chain_id=? AND lower(vault_address)=? AND onchain_session_id=? AND status IN ('RESERVED','SUBMITTING','CONFIRMING','RECOVERING') AND COALESCE(privy_idempotency_key,'') NOT LIKE 'nt574-%'", (nowi,nowi,str(reason)[:900],str(ident.get("walletAddress") or "").lower(),int(ident.get("chainId") or 0),str(ident.get("vaultAddress") or "").lower(),str(ident.get("onchainSessionId") or "")))
+            conn.execute("UPDATE nexus_live_operations SET status='ABORTED', updated_ts=?, completed_ts=?, error_text=? WHERE op_type='ENTRY' AND lower(wallet_address)=? AND chain_id=? AND lower(vault_address)=? AND onchain_session_id=? AND status='RESERVED' AND COALESCE(tx_hash,'')='' AND COALESCE(privy_idempotency_key,'')='' AND COALESCE(request_body_hash,'')=''", (nowi,nowi,str(reason)[:900],str(ident.get("walletAddress") or "").lower(),int(ident.get("chainId") or 0),str(ident.get("vaultAddress") or "").lower(),str(ident.get("onchainSessionId") or "")))
             conn.commit()
     finally: conn.close()
 
