@@ -25390,6 +25390,34 @@ def _send_mail(
         _mail_log(kind, recipient, subj, "skipped", "invalid recipient", meta=meta, mail_id=mail_id)
         return {"ok": False, "status": "skipped", "mail_id": mail_id, "error": "invalid recipient"}
 
+    # Contact-ticket admin delivery only; billing, alerts and user auto-replies keep their existing path.
+    if kind == "support_admin" and os.getenv("NEXUS_ANALYT_SUPPORT_TRANSPORT", "smtp") == "resend-relay":
+        try:
+            relay_key = os.getenv("NEXUS_ANALYT_SUPPORT_RELAY_KEY", "")
+            ticket_id = str((meta or {}).get("ticket_id", ""))
+            if not re.fullmatch(r"[a-f0-9]{64}", relay_key) or not re.fullmatch(r"SUP-[A-F0-9]{10}", ticket_id):
+                raise ValueError("Support relay configuration missing")
+            safe_reply = str(reply_to or "")
+            if not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+", safe_reply, flags=re.ASCII) or len(safe_reply) > 254:
+                safe_reply = ""
+            response = requests.post(
+                "https://mininex-backend.onrender.com/internal/support/analyt",
+                json={"ticket_id": ticket_id, "to": recipient,
+                      "subject": re.sub(r"[\\x00-\\x1f\\x7f]", " ", subj)[:300],
+                      "text": (text_body or _mail_text_from_html(html_body))[:12000],
+                      "reply_to": safe_reply},
+                headers={"Authorization": "Bearer " + relay_key},
+                timeout=20, allow_redirects=False,
+            )
+            if response.status_code != 200 or response.json().get("ok") is not True:
+                raise RuntimeError("Support relay rejected request")
+            _mail_log(kind, recipient, subj, "sent", meta=meta, mail_id=mail_id)
+            return {"ok": True, "status": "sent", "mail_id": mail_id}
+        except Exception as exc:
+            safe_error = "Support relay delivery not confirmed (" + type(exc).__name__ + ")"
+            _mail_log(kind, recipient, subj, "failed", safe_error, meta=meta, mail_id=mail_id)
+            return {"ok": False, "status": "failed", "mail_id": mail_id, "error": safe_error}
+
     if not SMTP_HOST or not SMTP_USER or not SMTP_PASS:
         _mail_log(kind, recipient, subj, "failed", "SMTP env missing", meta=meta, mail_id=mail_id)
         return {"ok": False, "status": "failed", "mail_id": mail_id, "error": "SMTP env missing"}
